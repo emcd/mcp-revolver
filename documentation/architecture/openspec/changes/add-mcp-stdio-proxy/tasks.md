@@ -1,22 +1,22 @@
 ## 1. Crate Setup and Dependencies
 
-- [ ] 1.1 Add runtime and dev dependencies to `Cargo.toml` (`tokio`, `serde`,
+- [x] 1.1 Add runtime and dev dependencies to `Cargo.toml` (`tokio`, `serde`,
   `serde_json`, `clap`, `regex`, `tracing`, `tracing-subscriber`, `thiserror`,
   and Unix process-group signal support) and update `Cargo.lock`.
-- [ ] 1.2 Define public module structure in `src/lib.rs` (`cli`, `error`,
+- [x] 1.2 Define public module structure in `src/lib.rs` (`cli`, `error`,
   `protocol`, `build`, `process`, `proxy`) and typed error hierarchy in
   `src/error.rs`.
 
 ## 2. CLI Configuration and Validation
 
-- [ ] 2.1 Implement `src/cli.rs` with `mcp-revolver [options] -- <command>
+- [x] 2.1 Implement `src/cli.rs` with `mcp-revolver [options] -- <command>
   [args...]` and `proxy` subcommand alias, including `--tool-name`,
   `--build-with`, `--cwd`, `--arguments-regex`, `--allow-arguments`,
   `--inherit-envvar`, `--clear-environment`, `--assign-envvar`,
   `--allow-envvar-assignment`, `--envvar-regex`, `--discover-mode`,
   `--notify-list-changed`, `--log-level`, `--log-file`,
   `--shutdown-timeout-ms`, `--startup-timeout-ms`, and `--build-timeout-ms`.
-- [ ] 2.2 Implement relative/absolute `--cwd` resolution, startup resolution
+- [x] 2.2 Implement relative/absolute `--cwd` resolution, startup resolution
   and absolute-path pinning of `<command>` from operator-owned inputs (startup
   `--cwd` and startup `PATH`) with Unix native-magic/`#!` shebang verification
   (rejecting headerless executable text files to prevent `execvp` `ENOEXEC`
@@ -31,7 +31,7 @@
   symmetrically scoping both regexes to runtime overrides only), POSIX env-name
   grammar checks, and duplicate/collision checks between `--inherit-envvar` and
   `--assign-envvar`.
-- [ ] 2.3 Add public-contract unit tests in `tests/unit/` covering CLI parsing,
+- [x] 2.3 Add public-contract unit tests in `tests/unit/` covering CLI parsing,
   `proxy` alias, defaults, `--cwd` validation, primary executable pinning from
   startup `PATH`/`--cwd`, headerless executable text-file rejection (no
   `/bin/sh` fallback), contradictory flag rejection, distinct `argv` shape /

@@ -115,30 +115,25 @@ with `--envvar-regex`) MUST be rejected at startup.
 - **THEN** the CLI exits non-zero at startup rejecting the contradictory flags
 
 ### Requirement: Startup Validation of Arguments Regex
-The CLI SHALL validate `--arguments-regex <PATTERN>` at startup by compiling
-`<PATTERN>` as a full-match regex (`\A(?:<PATTERN>)\z`) with
-`multi_line(false)` and `dot_matches_new_line(false)` and validating the
-default startup arguments using a boundary-preserving pre-check before joining:
-every default token MUST be non-empty and MUST NOT contain ASCII control bytes
-(`0x00..=0x1F`, `0x7F`) or ASCII whitespace (`0x20`, `\t`, `\v`, `\f`), so
-`args.join(" ")` is strictly injective with the executed `argv` vector.
+The CLI SHALL compile `--arguments-regex <PATTERN>` at startup as a full-match
+regex (`\A(?:<PATTERN>)\z`) with `multi_line(false)` and
+`dot_matches_new_line(false)`, exiting non-zero on invalid regex syntax.
+Symmetric with `--envvar-regex`, `--arguments-regex` SHALL constrain runtime
+`restart_server` `arguments` overrides only (leaving operator-owned startup
+default arguments after `-- <command>` unconstrained, while still rejecting
+NUL bytes unconditionally on all arguments).
 
 #### Scenario: Invalid regex syntax rejected at startup
 - **WHEN** the user passes `--arguments-regex '[unclosed'`
 - **THEN** the CLI exits non-zero at startup with a regex compilation error on
   `stderr`
 
-#### Scenario: Default arguments violating regex rejected at startup
-- **WHEN** the user passes `--arguments-regex '^--mode (dev|test)$' -- my-server --mode prod`
-- **THEN** the CLI exits non-zero at startup reporting that default arguments do
-  not match `--arguments-regex`
-
-#### Scenario: Default argument containing space or control byte rejected
-- **WHEN** the user passes `--arguments-regex '^--mode dev$'` and a default
-  argument is the single token `"--mode dev"` (containing `0x20`) or contains
-  a literal `0x0A` byte (even if the pattern contains `\s`)
-- **THEN** the categorical token pre-check rejects the arguments at startup
-  before regex matching
+#### Scenario: Operator startup default arguments are not constrained by runtime `--arguments-regex`
+- **WHEN** the user starts the proxy with
+  `--arguments-regex '^--log-level (debug|info)$' -- my-server --config '/path with spaces/cfg.toml'`
+- **THEN** startup succeeds because `--arguments-regex` validates runtime
+  `restart_server` `arguments` overrides only, without forcing operator
+  baseline flags into the client's allowlist regex
 
 ### Requirement: Startup Validation of Environment Options
 The CLI SHALL validate `--inherit-envvar`, `--assign-envvar`, and

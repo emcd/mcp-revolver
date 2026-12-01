@@ -26,10 +26,11 @@
   override flags on non-Unix targets, categorical boundary-preserving argument
   pre-check (rejecting empty tokens, ASCII control bytes, and internal ASCII
   whitespace under `--arguments-regex`, and NUL unconditionally), full-match
-  `--arguments-regex` and `--envvar-regex` compilation (`\A(?:...)\z`,
-  `multi_line(false)`, `dot_matches_new_line(false)`), startup validation of
-  default arguments, POSIX env-name grammar checks, and duplicate/collision
-  checks between `--inherit-envvar` and `--assign-envvar`.
+  `--arguments-regex` and `--envvar-regex` compilation at startup
+  (`\A(?:...)\z`, `multi_line(false)`, `dot_matches_new_line(false)`,
+  symmetrically scoping both regexes to runtime overrides only), POSIX env-name
+  grammar checks, and duplicate/collision checks between `--inherit-envvar` and
+  `--assign-envvar`.
 - [ ] 2.3 Add public-contract unit tests in `tests/unit/` covering CLI parsing,
   `proxy` alias, defaults, `--cwd` validation, primary executable pinning from
   startup `PATH`/`--cwd`, headerless executable text-file rejection (no

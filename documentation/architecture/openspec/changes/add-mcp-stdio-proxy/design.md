@@ -227,12 +227,15 @@ and never emitted to upstream `stdout`.
     strictly injective on Unix: every `0x20` byte corresponds one-to-one with
     an exact `argv` boundary, so `["--foo bar"]` cannot masquerade as
     `["--foo", "bar"]`.
-  - Compile with `RegexBuilder::new(&format!("\\A(?:{pattern})\\z"))` with
-    `multi_line(false)` and `dot_matches_new_line(false)`.
-  - Validate `args.join(" ")` against this full-match regex on **both**
-    initial startup (`default_args`, failing fast at startup on mismatch) and
-    every `restart_server` invocation **before** running `--build-with` or
-    stopping the live child.
+  - Compile at startup with `RegexBuilder::new(&format!("\\A(?:{pattern})\\z"))`
+    with `multi_line(false)` and `dot_matches_new_line(false)` (failing fast
+    on invalid regex syntax).
+  - Apply the token pre-check and full-match regex to every **runtime**
+    `restart_server` `arguments` override **before** running `--build-with` or
+    stopping the live child (symmetric with `--envvar-regex` applying to
+    runtime `environment` keys only, so operator-owned startup default
+    arguments remain unconstrained and least-privilege regexes never have to
+    widen to cover fixed startup flags or paths with spaces).
 - **Explicit trust boundary:** Pinning the primary executable and validating
   `--arguments-regex` / `--envvar-regex` restrict which primary binary is
   launched and the shape of client-supplied `argv` tokens and environment

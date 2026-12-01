@@ -43,7 +43,8 @@ that stays protocol-version agnostic and bridges both SEP-2575 and
   - Boundary-preserving, full-match regex validation (`--arguments-regex`,
     rejecting empty tokens, ASCII control bytes, and ASCII whitespace inside
     tokens before space-joining so authorization matches the exact executed
-    `argv` shape) applied to both startup defaults and runtime overrides.
+    `argv` shape) applied to runtime `arguments` overrides (symmetric with
+    `--envvar-regex`, leaving operator startup defaults unconstrained).
   - Child environment management modeled on Cistella's acceptance/assignment
     distinction: inherits ambient environment by default, with opt-in clean
     base (`--clear-environment` and repeatable `--inherit-envvar <NAME>`),

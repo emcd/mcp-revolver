@@ -56,14 +56,14 @@
 
 ## 4. Build Runner and Child Process Lifecycle
 
-- [ ] 4.1 Implement `src/build.rs` to execute `--build-with` in the resolved
+- [x] 4.1 Implement `src/build.rs` to execute `--build-with` in the resolved
   working directory in its own process group under `--build-timeout-ms`, with
   null stdin, a bounded `8 KiB` stdout/stderr tail buffer isolated from proxy
   stdout, cancellation support, identity-anchored process-group teardown
   (non-reaping observation while signalling `-pgid`, single reap + `ESRCH`
   confirmation at reap boundary, zero post-reap signals), and an
   identity-guarded `Drop` backstop.
-- [ ] 4.2 Implement `src/process.rs` to spawn child processes using the
+- [x] 4.2 Implement `src/process.rs` to spawn child processes using the
   startup-pinned absolute executable path via a verified non-searching,
   no-interpreter-fallback Unix launch primitive (`posix_spawn` without `p`
   with `POSIX_SPAWN_SETPGROUP`, or `fork` + `setpgid(0, 0)` + `execve(2)` —
@@ -82,7 +82,7 @@
   or reap, with immediate `ESRCH` vs `0`/`EPERM` check at reap boundary and
   zero post-revocation signals), and a signal-authority-guarded `Drop`
   backstop (reap-only in `RetiredReapOnly`, no-op in `Reaped`).
-- [ ] 4.3 Add public-contract unit tests in `tests/unit/` covering build
+- [x] 4.3 Add public-contract unit tests in `tests/unit/` covering build
   success/failure/timeout/output-tail truncation, launch-time `ENOEXEC`
   rejection of a harmless `chmod +x` headerless plain-text file directly
   through the production process launcher (proving zero `/bin/sh` fallback on

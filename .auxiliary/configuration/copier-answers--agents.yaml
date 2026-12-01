@@ -1,0 +1,13 @@
+# Changes here will be overwritten by Copier
+_commit: v1.0a20-13-g7ef285b
+_src_path: gh:emcd/agents-common
+coders:
+- antigravity
+- claude
+- codex
+- opencode
+instructions_target: .auxiliary/agents/standards
+languages:
+- rust
+project_name: mcp-revolver
+support_local_models: true

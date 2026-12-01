@@ -21,5 +21,5 @@ and stays backwards-compatible with `initialize`-first MCP clients.
 
 - Design direction and background: `home:ideas/projects/15`
 - Prior `reloaderoo` findings and alternatives surveyed: `home:todos/infrastructure/3`
-- Delegated review seats: Tier-1 `reviewer@rust-foundation`, Tier-2 `advisor@infrastructure`
+- Delegated review seats: Tier-1 `reviewer@infrastructure`, Tier-2 `advisor@infrastructure`
 - Crate shape: library + executable (`src/lib.rs` + `src/bin/mcp-revolver.rs`)

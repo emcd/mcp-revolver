@@ -2,3 +2,5 @@
 
 #[path = "unit/cli.rs"]
 mod cli;
+#[path = "unit/protocol.rs"]
+mod protocol;

@@ -40,17 +40,17 @@
 
 ## 3. JSON-RPC 2.0 Framing and Protocol Augmentation
 
-- [ ] 3.1 Implement `src/protocol.rs` for newline-delimited JSON-RPC 2.0 frame
+- [x] 3.1 Implement `src/protocol.rs` for newline-delimited JSON-RPC 2.0 frame
   parsing/serialization, disjoint internal request ID generation, client
   request classification (`server/discover`, `initialize`,
   `notifications/initialized`, `tools/list`, `tools/call`, passthrough, and
   client responses to server-initiated requests).
-- [ ] 3.2 Implement `capabilities.tools.listChanged = true` augmentation
+- [x] 3.2 Implement `capabilities.tools.listChanged = true` augmentation
   (preserving child `serverInfo` and other capabilities), `restart_server` tool
   descriptor injection with collision detection, structured JSON-RPC error
   builders (`-32601`, `-32603`, `-32000`), and `list_changed` notification
   builders.
-- [ ] 3.3 Add public-contract unit tests in `tests/unit/` covering framing,
+- [x] 3.3 Add public-contract unit tests in `tests/unit/` covering framing,
   capability augmentation, tool collision guard, internal ID disjointness, and
   tool schema generation (with and without runtime arguments enabled).
 

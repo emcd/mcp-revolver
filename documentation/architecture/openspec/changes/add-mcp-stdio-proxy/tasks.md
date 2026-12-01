@@ -95,13 +95,13 @@
 
 ## 5. Async Proxy Coordinator and Restart State Machine
 
-- [ ] 5.1 Implement `src/proxy.rs` (`ProxySession` over generic
+- [x] 5.1 Implement `src/proxy.rs` (`ProxySession` over generic
   `AsyncBufRead`/`AsyncWrite`) with explicit resource bounds (`16 MiB` max
   frame, `256`-frame channels, `1024` max in-flight requests), oversized/stalled
   peer handling, bidirectional passthrough (including server-initiated requests
   and client responses), buffered-reply draining before child-exit error
   synthesis, and stdout purity.
-- [ ] 5.2 Implement adaptive SEP-2575 `server/discover` bridging
+- [x] 5.2 Implement adaptive SEP-2575 `server/discover` bridging
   (`auto`/`passthrough`/`reject`, including transparent child respawn and
   `-32601` fallback when a legacy child crashes on `server/discover`), legacy
   `initialize` + `notifications/initialized` caching/replay, full paginated
@@ -112,7 +112,7 @@
   scans within the original `--startup-timeout-ms` deadline) or observed
   collision with revalidation before interception, and single injection on
   page 1 only.
-- [ ] 5.3 Implement serialized `restart_server` execution: terminal
+- [x] 5.3 Implement serialized `restart_server` execution: terminal
   `TeardownUnconfirmed` refusal (no stale numeric PGID signals/probes and no
   further builds or spawns), boundary-preserving runtime `arguments` and
   `environment` opt-in & full-match regex validation, stateless defaults-reuse
@@ -129,7 +129,7 @@
   `TeardownUnconfirmed` on post-teardown failure), full-inventory `tools/list`
   diff (`toolsAdded`, `toolsRemoved`, `toolCount`, `baselineAvailable`), and
   `--notify-list-changed` emission.
-- [ ] 5.4 Implement crash-resilient `Stopped` and terminal
+- [x] 5.4 Implement crash-resilient `Stopped` and terminal
   `TeardownUnconfirmed` states: drain buffered complete replies on unexpected
   child exit, perform identity-anchored group teardown while the crashed leader
   is still unreaped, synthesize `-32000` for remaining unanswered requests,

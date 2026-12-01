@@ -1,0 +1,408 @@
+//! End-to-end integration tests for stateful `initialize` relay, SEP-2575
+//! stateless `server/discover` relay, legacy crash-on-discover recovery,
+//! server-initiated requests, and version/capability compatibility gates.
+
+use mcp_revolver::proxy::ProxyExitCode;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::harness::{
+    TestClient, build_config, current_ambient_env, default_state,
+    parse_tool_result, write_fake_mcp_server, write_state,
+};
+
+#[tokio::test]
+async fn stateful_initialize_relay_restart_and_compatibility_rejection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    let mut state = default_state();
+    state["pages"] = json!([["echo_info", "alpha", "beta"]]);
+    state["startupStderr"] = json!("child stderr diagnostic noise");
+    write_state(&state_file, &state);
+
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+    let config = build_config(
+        &[
+            "mcp-revolver",
+            "--shutdown-timeout-ms",
+            "500",
+            "--startup-timeout-ms",
+            "5000",
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+
+    let mut client = TestClient::spawn(config, ambient);
+    let init_resp = client.initialize_stateful(1).await;
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "fake-mcp");
+    assert_eq!(
+        init_resp["result"]["capabilities"]["tools"]["listChanged"],
+        true
+    );
+    assert_eq!(
+        init_resp["result"]["capabilities"]["resources"]["subscribe"],
+        true
+    );
+
+    // Non-intercepted method with custom _meta passes through verbatim.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "file:///demo", "_meta": { "progressToken": "t1" } }
+        }))
+        .await;
+    let (_, passthrough) = client.recv_until_id(&json!(2)).await;
+    assert_eq!(passthrough["result"]["echoMethod"], "resources/read");
+    assert_eq!(
+        passthrough["result"]["echoParams"]["_meta"]["progressToken"],
+        "t1"
+    );
+
+    // Server-initiated request (roots/list) + client response roundtrip.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "ask_client_roots", "arguments": {} }
+        }))
+        .await;
+    let srv_req = client.recv().await;
+    assert_eq!(srv_req["method"], "roots/list");
+    assert_eq!(srv_req["id"], "srv-roots-1");
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": "srv-roots-1",
+            "result": { "roots": [{ "uri": "file:///workspace" }] }
+        }))
+        .await;
+    let (_, roots_call_resp) = client.recv_until_id(&json!(3)).await;
+    let (is_err, roots_body) = parse_tool_result(&roots_call_resp);
+    assert!(!is_err);
+    assert_eq!(
+        roots_body["rootsReply"]["result"]["roots"][0]["uri"],
+        "file:///workspace"
+    );
+
+    // Capture initial child PID.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "echo_info", "arguments": {} }
+        }))
+        .await;
+    let (_, info1_resp) = client.recv_until_id(&json!(4)).await;
+    let (_, info1) = parse_tool_result(&info1_resp);
+    let pid1 = info1["pid"].as_i64().expect("pid1");
+
+    // Change tools for next generation and restart.
+    state["pages"] = json!([["echo_info", "alpha", "gamma"]]);
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": { "reason": "add gamma" }
+            }
+        }))
+        .await;
+    let (notifs, restart_resp) = client.recv_until_id(&json!(5)).await;
+    let methods: Vec<&str> = notifs
+        .iter()
+        .filter_map(|m| m.get("method").and_then(Value::as_str))
+        .collect();
+    assert!(methods.contains(&"notifications/tools/list_changed"));
+    assert!(methods.contains(&"notifications/resources/list_changed"));
+
+    let (is_err, body) = parse_tool_result(&restart_resp);
+    assert!(!is_err, "expected successful restart, got: {body}");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["baselineAvailable"], true);
+    assert_eq!(body["toolsAdded"], json!(["gamma"]));
+    assert_eq!(body["toolsRemoved"], json!(["beta"]));
+    assert_eq!(body["toolCount"], 3);
+    assert_eq!(body["backend"]["restarted"], true);
+    assert_eq!(body["backend"]["running"], true);
+
+    // Verify new child received replayed initialize + notifications/initialized.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "echo_info", "arguments": {} }
+        }))
+        .await;
+    let (_, info2_resp) = client.recv_until_id(&json!(6)).await;
+    let (_, info2) = parse_tool_result(&info2_resp);
+    assert_ne!(info2["pid"].as_i64().expect("pid2"), pid1);
+    assert_eq!(info2["initParams"]["protocolVersion"], "2025-03-26");
+    assert_eq!(info2["initializedReceived"], true);
+
+    // Reject replacement negotiating a different protocolVersion.
+    state["protocolVersion"] = json!("2024-11-05");
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, mismatch_resp) = client.recv_until_id(&json!(7)).await;
+    let (is_err, mismatch_body) = parse_tool_result(&mismatch_resp);
+    assert!(is_err);
+    assert_eq!(mismatch_body["backend"]["running"], false);
+    assert!(
+        mismatch_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("2024-11-05")
+    );
+
+    // Reject replacement dropping previously advertised resources.subscribe.
+    state["protocolVersion"] = json!("2025-03-26");
+    state["capabilities"] = json!({
+        "tools": {},
+        "resources": { "subscribe": false }
+    });
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, cap_resp) = client.recv_until_id(&json!(8)).await;
+    let (is_err, cap_body) = parse_tool_result(&cap_resp);
+    assert!(is_err);
+    assert_eq!(cap_body["backend"]["running"], false);
+    assert!(
+        cap_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("resources.subscribe")
+    );
+
+    // Restore valid capabilities and recover cleanly from Stopped.
+    state["capabilities"] = json!({
+        "tools": {},
+        "resources": { "subscribe": true }
+    });
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, rec_resp) = client.recv_until_id(&json!(9)).await;
+    let (is_err, rec_body) = parse_tool_result(&rec_resp);
+    assert!(!is_err, "recovery failed: {rec_body}");
+    assert_eq!(rec_body["backend"]["running"], true);
+
+    assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+}
+
+#[tokio::test]
+async fn stateless_discover_relay_restart_and_supported_versions_regression() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    let mut state = default_state();
+    state["supportedVersions"] = json!(["2026-07-28", "2026-03-01"]);
+    state["capabilities"] = json!({
+        "tools": {},
+        "resources": { "subscribe": true }
+    });
+    write_state(&state_file, &state);
+
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+    let config = build_config(
+        &[
+            "mcp-revolver",
+            "--notify-list-changed",
+            "never",
+            "--shutdown-timeout-ms",
+            "500",
+            "--startup-timeout-ms",
+            "5000",
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+
+    let mut client = TestClient::spawn(config, ambient);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        }))
+        .await;
+    let (_, disc) = client.recv_until_id(&json!(1)).await;
+    assert_eq!(disc["result"]["capabilities"]["tools"]["listChanged"], true);
+
+    // Clean stateless restart with --notify-list-changed never emits zero notifs.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (notifs, ok_restart) = client.recv_until_id(&json!(2)).await;
+    assert!(
+        notifs.is_empty(),
+        "expected no notifications under --notify-list-changed never: {notifs:?}"
+    );
+    let (is_err, ok_body) = parse_tool_result(&ok_restart);
+    assert!(!is_err, "stateless restart failed: {ok_body}");
+
+    // Omitting initially advertised "2026-03-01" MUST fail even though
+    // preferred probe version "2026-07-28" is still present.
+    state["supportedVersions"] = json!(["2026-07-28"]);
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, ver_resp) = client.recv_until_id(&json!(3)).await;
+    let (is_err, ver_body) = parse_tool_result(&ver_resp);
+    assert!(is_err);
+    assert_eq!(ver_body["backend"]["running"], false);
+    assert!(
+        ver_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("2026-03-01")
+    );
+
+    // Dropping advertised "resources" capability MUST fail on stateless restart.
+    state["supportedVersions"] = json!(["2026-07-28", "2026-03-01"]);
+    state["capabilities"] = json!({ "tools": {} });
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, cap_resp) = client.recv_until_id(&json!(4)).await;
+    let (is_err, cap_body) = parse_tool_result(&cap_resp);
+    assert!(is_err);
+    assert!(
+        cap_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("resources")
+    );
+
+    assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+}
+
+#[tokio::test]
+async fn legacy_rmcp_crash_on_discover_auto_respawn_and_reject_mode() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    let mut state = default_state();
+    state["mode"] = json!("crash_on_discover");
+    write_state(&state_file, &state);
+
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+
+    // Auto mode: child crashes on server/discover -> transparent respawn + -32601.
+    let cfg_auto = build_config(
+        &[
+            "mcp-revolver",
+            "--discover-mode",
+            "auto",
+            "--shutdown-timeout-ms",
+            "500",
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+    let mut client = TestClient::spawn(cfg_auto, ambient.clone());
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {}
+        }))
+        .await;
+    let (_, disc_err) = client.recv_until_id(&json!(1)).await;
+    assert_eq!(disc_err["error"]["code"], -32601);
+
+    // Client falls back to initialize against transparently respawned child.
+    let init_resp = client.initialize_stateful(2).await;
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+
+    // Reject mode: -32601 without touching child (child never crashes).
+    let cfg_reject = build_config(
+        &[
+            "mcp-revolver",
+            "--discover-mode",
+            "reject",
+            "--shutdown-timeout-ms",
+            "500",
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+    let mut client2 = TestClient::spawn(cfg_reject, ambient);
+    client2
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "server/discover",
+            "params": {}
+        }))
+        .await;
+    let (_, rej) = client2.recv_until_id(&json!(10)).await;
+    assert_eq!(rej["error"]["code"], -32601);
+    let init2 = client2.initialize_stateful(11).await;
+    assert_eq!(init2["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(client2.close_eof().await, ProxyExitCode::OK);
+}

@@ -2,7 +2,7 @@
 //! teardown, replacement spawn, version/capability compatibility gate,
 //! inventory diff, and `list_changed` notification emission.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -17,8 +17,9 @@ use crate::build::BuildOutcome;
 use crate::cli::NotifyListChanged;
 use crate::process::TeardownOutcome;
 use crate::protocol::{
-    NOTIFY_PROMPTS_LIST_CHANGED, NOTIFY_RESOURCES_LIST_CHANGED,
-    NOTIFY_TOOLS_LIST_CHANGED, build_notification, build_tool_call_response,
+    ClientMessageKind, NOTIFY_PROMPTS_LIST_CHANGED,
+    NOTIFY_RESOURCES_LIST_CHANGED, NOTIFY_TOOLS_LIST_CHANGED,
+    build_notification, build_tool_call_response, classify_client_message,
     parse_restart_tool_input,
 };
 
@@ -92,6 +93,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
 
         self.restart_in_progress = true;
+        self.reject_deferred_concurrent_restarts().await;
 
         // Step 1: Optional pre-restart --build-with (live child untouched).
         let build_outcome = if let Some(cmd) = self.config.build_with.clone() {
@@ -374,6 +376,23 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
         let resp = build_tool_call_response(id, &payload, false);
         let _ = self.send_upstream(&resp).await;
+    }
+
+    async fn reject_deferred_concurrent_restarts(&mut self) {
+        let mut kept = VecDeque::with_capacity(self.deferred_client.len());
+        while let Some(item) = self.deferred_client.pop_front() {
+            if let ClientInput::Frame(ref msg) = item
+                && let ClientMessageKind::ToolsCall { id, tool_name, .. } =
+                    classify_client_message(msg)
+                && tool_name == self.config.tool_name
+            {
+                let resp = self.concurrent_restart_response(id);
+                let _ = self.send_upstream(&resp).await;
+                continue;
+            }
+            kept.push_back(item);
+        }
+        self.deferred_client = kept;
     }
 
     async fn run_build_with_pump(&mut self, command: &str) -> BuildOutcome {

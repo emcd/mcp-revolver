@@ -140,11 +140,11 @@
 
 ## 6. Binary Entrypoint, Integration Tests, and Documentation
 
-- [ ] 6.1 Wire `src/bin/mcp-revolver.rs` with CLI parsing, `tracing` setup to
+- [x] 6.1 Wire `src/bin/mcp-revolver.rs` with CLI parsing, `tracing` setup to
   `stderr` / optional `--log-file`, signal handling (`SIGINT`/`SIGTERM`/`SIGHUP`)
   with cancellation of in-flight build/restart phases, and exit code `124` on
   unconfirmed teardown or stalled drain.
-- [ ] 6.2 Add end-to-end integration tests in `tests/integration/` with
+- [x] 6.2 Add end-to-end integration tests in `tests/integration/` with
   hermetic fake stdio MCP server fixtures covering: stateful `initialize`-first
   relay and restart, protocol-version mismatch and dropped-capability rejection
   on stateful and stateless restarts (including stateless `supportedVersions`
@@ -170,7 +170,7 @@
   oversized frame & in-flight cap bounds, server-initiated requests,
   unresponsive child `SIGKILL` teardown, and benign leader-exits-first in-group
   grandchild termination across restart, build, and shutdown.
-- [ ] 6.3 Update `README.md` and `CHANGELOG.md` (`[Unreleased]`) with CLI
+- [x] 6.3 Update `README.md` and `CHANGELOG.md` (`[Unreleased]`) with CLI
   usage, options, SEP-2575 behavior, and `restart_server` examples; verify
   `cargo fmt --check`, `clippy`, `nextest`, doctests, `linecheck`, and
   `pre-commit` hooks pass cleanly.

@@ -1,0 +1,18 @@
+[package]
+name = "mcp-revolver"
+version = "0.1.0"
+description = "Restartable stdio proxy for Model Context Protocol (MCP) servers."
+authors = []
+license = "Apache-2.0"
+repository = "https://github.com/emcd/mcp-revolver"
+homepage = "https://github.com/emcd/mcp-revolver"
+edition = "2024"
+rust-version = "1.98"
+
+[lib]
+name = "mcp_revolver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcp-revolver"
+path = "src/bin/mcp-revolver.rs"

@@ -5,23 +5,21 @@ Structured tracking stays in `nb`.
 
 ## Purpose
 
-[Describe your project's purpose and goals]
+`mcp-revolver` is a restartable stdio proxy for Model Context Protocol (MCP)
+servers (replacing `reloaderoo` for MCP development workflows). It relays
+JSON-RPC over stdio, exposes a `restart_server` capability without dropping the
+upstream client connection, supports SEP-2575 `server/discover` from day one,
+and stays backwards-compatible with `initialize`-first MCP clients.
 
 ## Tech Stack
 
-[List your primary technologies]
+- **Language:** Rust (edition 2024, MSRV 1.98)
+- **Templates:** `emcd/rust-project-common` + `emcd/agents-common`
+- **Testing & QA:** `cargo-nextest`, `clippy`, `rustfmt`, `linecheck`, `pre-commit`
 
 ## Notes
 
-<!-- Accumulate project-specific knowledge, constraints, deviations, and durable
-     links here. For structured items, use `nb`.
-
-     Migration: if upgrading from an AGENTS.md that still had inline Purpose,
-     Tech Stack, or Project Notes sections, move that body here once, then accept
-     the template-owned AGENTS.md pointer.
-
-     TODO: If this project uses multiple agent/clone roles, create a stable
-     team-organization note in `nb`, modeled after one of the examples at:
-     https://raw.githubusercontent.com/emcd/agents-common/master/examples/nb-notes/team-organization/README.md
-     Then link the note here, for example:
-     - Team org, role ownership, signoff policy, and merge workflow: `coordination/general/<n>` -->
+- Design direction and background: `home:ideas/projects/15`
+- Prior `reloaderoo` findings and alternatives surveyed: `home:todos/infrastructure/3`
+- Delegated review seats: Tier-1 `reviewer@rust-foundation`, Tier-2 `advisor@infrastructure`
+- Crate shape: library + executable (`src/lib.rs` + `src/bin/mcp-revolver.rs`)

@@ -132,8 +132,8 @@ where
 ///   may collect managed leaders while handles are live.
 /// - On Unix platforms without atomic `pipe2(O_CLOEXEC)` (such as macOS),
 ///   library-internal spawns serialize pipe setup with `fork()`, while
-///   unrelated host `fork()` calls in the same process must not race
-///   concurrently with spawns.
+///   unrelated host process creation that can inherit descriptors (including
+///   `fork()` and host spawn APIs) must not race concurrently with spawns.
 ///
 /// # Errors
 ///

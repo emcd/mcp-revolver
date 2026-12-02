@@ -157,7 +157,8 @@ impl ProxyRuntime for SystemProxyRuntime {
 /// [`spawn_child_process`]: preserve `SIGCHLD` as `SIG_DFL` without
 /// `SA_NOCLDWAIT` for the entire lifetime of managed child and build leaders,
 /// run no competing waiter (`waitpid(-1)` or custom `SIGCHLD` reaper), and
-/// avoid concurrent unrelated `fork()` calls while spawning on platforms
+/// avoid concurrent unrelated process creation that can inherit descriptors
+/// (including `fork()` and host spawn APIs) while spawning on platforms
 /// without atomic `pipe2(O_CLOEXEC)`.
 pub struct ProxySession<R: ProxyRuntime = SystemProxyRuntime> {
     config: ProxyConfig,

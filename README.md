@@ -5,49 +5,83 @@
 [![Package Version](https://img.shields.io/crates/v/mcp-revolver)](https://crates.io/crates/mcp-revolver/)
 [![Documentation](https://docs.rs/mcp-revolver/badge.svg)](https://docs.rs/mcp-revolver/)
 
-Restartable stdio proxy for Model Context Protocol (MCP) servers.
+🎡 **Restartable stdio proxy for Model Context Protocol (MCP) servers.**
 
 `mcp-revolver` sits between an MCP client and a stdio MCP server during
-development workflows, providing a `restart_server` tool without dropping the
-upstream client connection. It speaks raw newline-delimited JSON-RPC 2.0 (no
-MCP SDK coupling), with day-one adaptive support for SEP-2575
-`server/discover` alongside legacy `initialize`-first clients.
+development, injecting a `restart_server` tool so you (or your agent) can
+rebuild and cycle the backend without dropping the upstream client session.
+Written in Rust as a raw newline-delimited JSON-RPC 2.0 relay with zero MCP
+SDK coupling, it stays protocol-version agnostic and bridges both SEP-2575
+`server/discover` and legacy `initialize`-first clients out of the box.
 
-## Installation
+## Key Features ⭐
 
-Add the library crate to your project:
+- **Raw JSON-RPC 2.0 relay (no MCP SDK lock-in):** Non-intercepted methods,
+  notifications, server-initiated requests, `_meta` fields, and future protocol
+  extensions pass through verbatim.
+- **Adaptive SEP-2575 & legacy bridging:** Supports `server/discover`
+  (`--discover-mode auto|passthrough|reject`), transparently recovers from
+  legacy `rmcp` 1.x crash-on-discover backends, and replays cached `initialize`
+  + `notifications/initialized` handshakes across restarts.
+- **Optional pre-restart builds (`--build-with`):** Rebuilds before stopping
+  the live child; build failures or timeouts leave the running server untouched
+  and return a bounded 8 KiB output tail.
+- **Flexible runtime overrides:** Optionally pass stateless `arguments` or
+  `environment` overrides per `restart_server` call (unconstrained or guarded
+  by regular expressions), reverting automatically to startup defaults when
+  omitted.
 
-```sh
-cargo add mcp-revolver
-```
+## Installation 📦
 
-Install the executable:
+### Install Executable
+
+Install from [crates.io](https://crates.io/crates/mcp-revolver):
 
 ```sh
 cargo install mcp-revolver
 ```
 
-## Usage
+### Add Library Crate
 
-Direct form or explicit `proxy` subcommand alias:
+```sh
+cargo add mcp-revolver
+```
+
+## Quick Examples 💡
+
+Direct invocation or explicit `proxy` subcommand alias:
 
 ```sh
 mcp-revolver [OPTIONS] -- <COMMAND> [ARGS...]
 mcp-revolver proxy [OPTIONS] -- <COMMAND> [ARGS...]
 ```
 
-### Quick Start Examples
-
 Wrap a Rust MCP server with a pre-restart build:
 
 ```sh
 mcp-revolver \
-  --cwd ./my-mcp-server \
   --build-with 'cargo build' \
   -- ./target/debug/my-mcp-server --log-level info
 ```
 
-Allow constrained runtime `arguments` and `environment` overrides on
+Configure in an MCP client (e.g., `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "my-server": {
+      "command": "mcp-revolver",
+      "args": [
+        "--build-with", "cargo build",
+        "--",
+        "./target/debug/my-mcp-server", "--log-level", "info"
+      ]
+    }
+  }
+}
+```
+
+Allow regex-constrained runtime `arguments` and `environment` overrides on
 `restart_server`:
 
 ```sh
@@ -59,108 +93,69 @@ mcp-revolver \
   -- ./target/debug/my-mcp-server --log-level info
 ```
 
-### CLI Options
+For full client configurations, `--cwd` usage, `restart_server` JSON
+request/response examples, SEP-2575 bridging behavior, exit codes, and library
+embedding details, see [documentation/usage.md](documentation/usage.md).
+
+## CLI Options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--tool-name <NAME>` | `restart_server` | Name of the injected MCP restart tool (reserved only after verifying the full paginated child `tools/list`). |
-| `--build-with <COMMAND>` | none | Optional shell command executed in `--cwd` using the proxy's ambient environment before tearing down the live child. |
-| `--cwd <DIR>` | current dir | Working directory (relative or absolute) for both `--build-with` and the wrapped child process. |
-| `--arguments-regex <PATTERN>` | none | Enables and constrains runtime `arguments` overrides via full-match regex (`\A(?:...)\z`) with an injective per-token whitespace/control-byte pre-check. Mutually exclusive with `--allow-arguments`. |
-| `--allow-arguments` | `false` | Enables unconstrained runtime `arguments` overrides on `restart_server`. Mutually exclusive with `--arguments-regex`. |
-| `--clear-environment` | `false` | Starts the child process from an empty base environment instead of inheriting ambient variables. |
-| `--inherit-envvar <NAME>` | none (repeatable) | Starts the child from an empty base environment and inherits only explicitly named ambient variables. |
-| `--assign-envvar <NAME=VALUE>` | none (repeatable) | Baseline environment variable assignment overlaid onto the child environment on startup and every restart. |
-| `--envvar-regex <PATTERN>` | none | Enables and constrains runtime `environment` override/deletion keys via full-match regex (`\A(?:...)\z`). Mutually exclusive with `--allow-envvar-assignment`. |
+| `--tool-name <NAME>` | `restart_server` | Name of the injected restart tool (collision-checked across full paginated `tools/list`). |
+| `--build-with <COMMAND>` | none | Shell command run in `--cwd` (ambient env) before stopping the live child. |
+| `--cwd <DIR>` | current dir | Working directory (relative or absolute) for `--build-with` and the child process. |
+| `--arguments-regex <PATTERN>` | none | Enables/validates runtime `arguments` via full-match regex with token boundary pre-check. Mutually exclusive with `--allow-arguments`. |
+| `--allow-arguments` | `false` | Enables unconstrained runtime `arguments` overrides. Mutually exclusive with `--arguments-regex`. |
+| `--clear-environment` | `false` | Starts the child from an empty base environment instead of inheriting ambient env. |
+| `--inherit-envvar <NAME>` | none (repeatable) | Starts the child from an empty base env and inherits only named ambient variables. |
+| `--assign-envvar <NAME=VALUE>` | none (repeatable) | Baseline environment assignment applied to the child on startup and every restart. |
+| `--envvar-regex <PATTERN>` | none | Enables/validates runtime `environment` override/deletion keys via full-match regex. Mutually exclusive with `--allow-envvar-assignment`. |
 | `--allow-envvar-assignment` | `false` | Enables unconstrained runtime `environment` overrides and `null` deletions. Mutually exclusive with `--envvar-regex`. |
-| `--discover-mode <MODE>` | `auto` | SEP-2575 `server/discover` policy: `auto` (forward; transparently respawn and reply `-32601` if a legacy child exits on probe), `passthrough`, or `reject`. |
+| `--discover-mode <MODE>` | `auto` | SEP-2575 `server/discover` policy: `auto`, `passthrough`, or `reject`. |
 | `--notify-list-changed <MODE>` | `auto` | Post-restart `notifications/*/list_changed` policy: `auto`, `always`, or `never`. |
-| `--log-level <LEVEL>` | `warn` | Diagnostic log verbosity (`error`, `warn`, `info`, `debug`, `trace`) written strictly to `stderr` (never `stdout`). |
-| `--log-file <PATH>` | none | Optional file path receiving proxy diagnostic logs in addition to `stderr`. |
-| `--shutdown-timeout-ms <MS>` | `5000` | Bounded teardown budget (`>= 100` ms), partitioned 40% graceful `stdin` close / 40% `SIGTERM` / 20% reserved post-`SIGKILL` reap window. |
+| `--log-level <LEVEL>` | `warn` | Diagnostic verbosity (`error`, `warn`, `info`, `debug`, `trace`) written strictly to `stderr`. |
+| `--log-file <PATH>` | none | Optional log file receiving diagnostics alongside `stderr`. |
+| `--shutdown-timeout-ms <MS>` | `5000` | Bounded teardown budget (`>= 100` ms; 40% graceful / 40% `SIGTERM` / 20% reserved reap). |
 | `--startup-timeout-ms <MS>` | `15000` | Bounded readiness handshake and paginated `tools/list` timeout (`>= 100` ms). |
 | `--build-timeout-ms <MS>` | `120000` | Bounded `--build-with` execution timeout (`>= 100` ms). |
 
-### SEP-2575 `server/discover` and Legacy `initialize` Bridging
+## Inspirations & Comparison
 
-- **Stateless (`server/discover`)**: In `auto` or `passthrough` mode, a valid
-  `server/discover` result is returned with `capabilities.tools.listChanged =
-  true`. On restart, `mcp-revolver` re-probes `server/discover` and verifies
-  that the replacement retains the full initial `supportedVersions` set and all
-  previously advertised capabilities before promoting it.
-- **Legacy `rmcp` 1.x crash-on-discover**: In `auto` mode, if a legacy child
-  exits immediately upon receiving `server/discover`, `mcp-revolver` tears down
-  the crashed child cleanly, transparently respawns a fresh child with startup
-  defaults, and returns JSON-RPC `-32601` (`Method not found`) so the client
-  falls back cleanly to `initialize`.
-- **Stateful (`initialize`)**: `initialize` params, negotiated
-  `protocolVersion`, effective capabilities, and `notifications/initialized`
-  are cached and replayed on restart. Replacements negotiating a different
-  `protocolVersion` or dropping advertised capabilities are rejected without
-  silent translation.
+`mcp-revolver` was directly inspired by
+[cameroncooke/reloaderoo](https://github.com/cameroncooke/reloaderoo), which
+pioneered the `restart_server` MCP proxy workflow and whose `proxy` subcommand
+syntax `mcp-revolver` accepts as an alias for easy migration. We also surveyed
+[0xHayd3n/mcp-reloader](https://github.com/0xHayd3n/mcp-reloader) and
+[yotsuda/mcp-sitter](https://github.com/yotsuda/mcp-sitter) while deciding
+whether to adopt an existing proxy or build a raw JSON-RPC relay in Rust.
 
-### Calling `restart_server`
+| Aspect | `mcp-revolver` | [`reloaderoo`](https://github.com/cameroncooke/reloaderoo) | [`mcp-reloader`](https://github.com/0xHayd3n/mcp-reloader) | [`mcp-sitter`](https://github.com/yotsuda/mcp-sitter) |
+| --- | --- | --- | --- | --- |
+| **Runtime** | Compiled Rust binary | TypeScript / Node.js | TypeScript / Node.js | .NET NativeAOT (via npm) |
+| **Protocol handling** | Raw JSON-RPC 2.0 (no MCP SDK) | TypeScript MCP SDK | Minimal JS/TS relay | Native stdio supervisor |
+| **SEP-2575 `server/discover`** | Adaptive (`auto` / `passthrough` / `reject`) + legacy fallback | No (1.1.5) | No | No |
+| **Pre-restart builds** | Built-in `--build-with` (preserves live child on failure) | External | External | External |
+| **Runtime overrides** | Stateless `arguments` & `environment` (regex or allow) | Static launch | Static launch | Static launch |
+| **Process teardown** | Identity-anchored Unix process-group teardown | Child kill | Child kill | Supervised kill (`sitter_kill`) |
+| **Extra modes** | Proxy-only | Proxy + `inspect` CLI | Proxy / watcher | Control tools (`sitter_status`, `sitter_child_stderr`) |
+| **Maintenance / fit** | Actively maintained; Linux & macOS (x86_64 & arm64) | Dormant since 1.1.5; breaks on newer MCP SDKs | Minimal 0.1.0 prototype | Active, but no `linux-arm64` binaries |
 
-Invoke the injected tool via `tools/call`:
+If you want a one-shot CLI inspector (`reloaderoo inspect`) for legacy stdio
+servers, `reloaderoo` remains a handy reference. For day-to-day agentic MCP
+development across modern and legacy clients, `mcp-revolver` is designed as a
+drop-in proxy replacement.
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 42,
-  "method": "tools/call",
-  "params": {
-    "name": "restart_server",
-    "arguments": {
-      "reason": "rebuild after editing handler",
-      "arguments": ["--log-level", "debug"],
-      "environment": {
-        "APP_TRACE": "1",
-        "APP_OLD_FLAG": null
-      }
-    }
-  }
-}
-```
+## Documentation 📚
 
-Both `arguments` and `environment` are **stateless**: omitting them on a later
-`restart_server` call reverts to the original startup defaults. The tool
-returns a structured JSON summary inside `result.content[0].text` reporting
-`ok`, `arguments`, `build` (including an 8 KiB bounded `outputTail`),
-`backend`, `baselineAvailable`, `toolsAdded`, `toolsRemoved`, and `toolCount`.
+- [Usage & Operations Guide](documentation/usage.md) — MCP client configs,
+  build/override recipes, SEP-2575 bridging, exit codes, and embedding contract
+- [Changelog](CHANGELOG.md) — release history
+- OpenSpec capability specifications:
+  [cli-interface](documentation/architecture/openspec/specs/cli-interface/spec.md),
+  [stdio-relay](documentation/architecture/openspec/specs/stdio-relay/spec.md),
+  [server-lifecycle](documentation/architecture/openspec/specs/server-lifecycle/spec.md)
 
-### Operational and Security Guarantees
-
-- **Primary executable pinning and no-shell `execve`**: `<command>` is resolved
-  once at startup from operator-owned `--cwd` and startup `PATH` and launched
-  directly on Linux and macOS via `fork` + `setpgid(0, 0)` + `execve(2)` (never
-  `execvp`/`posix_spawnp`). Runtime child `PATH` overrides cannot retarget the
-  primary executable, and headerless executable plain-text files fail directly
-  with `ENOEXEC` without `/bin/sh` fallback.
-- **Runtime-only policy regexes**: `--arguments-regex` and `--envvar-regex`
-  govern runtime `restart_server` overrides only; operator-supplied startup
-  default arguments and `--assign-envvar` entries remain unconstrained.
-- **Identity-anchored process-group teardown**: Every child and `--build-with`
-  command runs in its own Unix process group (`pgid == leader_pid`) held
-  unreaped via `WNOWAIT` until after group signalling, preventing stale-PID
-  signalling. If teardown cannot be confirmed, `mcp-revolver` latches terminal
-  `TeardownUnconfirmed`, refuses further builds or spawns, never re-signals the
-  retired PGID, and exits with code `124` on shutdown.
-- **Trust boundary**: `--build-with` executes an operator-configured shell
-  command (not a sandbox), and any client on the MCP connection may trigger it
-  and read its bounded 8 KiB output tail. Descendants that explicitly detach
-  via `setsid()`/`setpgid()` require outer container or cgroup confinement.
-- **Resource bounds**: `16 MiB` maximum JSON-RPC frame size, `256`-frame
-  bounded channels, `1024` maximum concurrent in-flight client requests, and
-  `64`-page / `4096`-tool inventory caps.
-
-## Additional Badges
-
-[![Last Commit](https://img.shields.io/github/last-commit/emcd/mcp-revolver)](https://github.com/emcd/mcp-revolver/)
-[![Copier](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/copier-org/copier/master/img/badge/badge-grayscale-inverted-border-orange.json)](https://github.com/copier-org/copier)
-[![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
-[![Downloads](https://img.shields.io/crates/d/mcp-revolver)](https://crates.io/crates/mcp-revolver/)
-
-## Contribution
+## Contribution 🤝
 
 Contribution to this project is welcome! However, it must follow the [code of
 conduct](https://emcd.github.io/documentation-common/v1/sphinx-html/common/conduct.html)
@@ -173,6 +168,26 @@ improve the source code or documentation.
 
 For development guidance and standards, please see the [development
 guide](https://emcd.github.io/documentation-common/v1/sphinx-html/common/contribution.html).
+
+## Additional Indicia
+
+[![Last Commit](https://img.shields.io/github/last-commit/emcd/mcp-revolver)](https://github.com/emcd/mcp-revolver/)
+[![Copier](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/copier-org/copier/master/img/badge/badge-grayscale-inverted-border-orange.json)](https://github.com/copier-org/copier)
+[![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
+[![Downloads](https://img.shields.io/crates/d/mcp-revolver)](https://crates.io/crates/mcp-revolver/)
+
+## Other Projects by This Author 🌟
+
+- [agentmux](https://github.com/emcd/agentmux) ([agentmux](https://crates.io/crates/agentmux/) on Crates.io) — 📡 Provides **relays for inter-agent communication** and a single pane of glass for managing multiple agent harness sessions.
+- [cistella](https://github.com/emcd/cistella) ([cistella](https://crates.io/crates/cistella/) on Crates.io) — 🧱 A **sandboxing application** which **isolates agent sessions** via various technologies.
+- [nb-mcp-server](https://github.com/emcd/nb-mcp-server) ([nb-mcp-server](https://crates.io/crates/nb-mcp-server/) on Crates.io) — 🗒️ An MCP server wrapping the `nb` CLI for **LLM-friendly note-taking**.
+- [python-accretive](https://github.com/emcd/python-accretive) ([accretive](https://pypi.org/project/accretive/) on PyPI) — 🌌 A Python library package providing **accretive data structures**.
+- [python-classcore](https://github.com/emcd/python-classcore) ([classcore](https://pypi.org/project/classcore/) on PyPI) — 🏭 Foundational Python class factories and decorators for immutability and concealment.
+- [python-detextive](https://github.com/emcd/python-detextive) ([detextive](https://pypi.org/project/detextive/) on PyPI) — 🕵️ Consolidated text detection (MIME types, character sets, line separators) for Python.
+- [python-dynadoc](https://github.com/emcd/python-dynadoc) ([dynadoc](https://pypi.org/project/dynadoc/) on PyPI) — 📝 Bridges rich annotations and automatic documentation generation in Python.
+- [python-falsifier](https://github.com/emcd/python-falsifier) ([falsifier](https://pypi.org/project/falsifier/) on PyPI) — 🎭 Base class for falsey objects in Python.
+- [python-frigid](https://github.com/emcd/python-frigid) ([frigid](https://pypi.org/project/frigid/) on PyPI) — 🔒 Immutable data structures for Python.
+- [python-ictr](https://github.com/emcd/python-ictr) ([ictr](https://pypi.org/project/ictr/) on PyPI) — 🍦 Non-intrusive debugging with flavored traces and configurable outputs.
 
 ## License
 

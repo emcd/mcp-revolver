@@ -65,6 +65,13 @@ impl BuildOutcome {
 /// Runs `--build-with` in `cwd` using `ambient_env` (never child-scrubbed env)
 /// under `build_timeout`, cancelling if `shutdown_rx` turns `true`, and always
 /// performing identity-anchored process-group cleanup under `shutdown_timeout`.
+///
+/// # Host Preconditions
+///
+/// On Unix, callers using this helper directly must uphold the same
+/// lifetime-wide `SIGCHLD`, exclusive-wait, and non-`pipe2` process-creation
+/// preconditions documented on
+/// [`spawn_child_process`](crate::process::spawn_child_process).
 pub async fn run_build_command(
     command: &str,
     cwd: &Path,

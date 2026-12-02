@@ -3,10 +3,11 @@
 
 mod policy;
 mod resolve;
+mod windows_env;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,7 +21,20 @@ use self::policy::{
     build_arguments_policy, build_environment_policy,
     parse_startup_environment,
 };
+pub use self::resolve::{
+    is_ambiguous_windows_relative_path, is_strictly_absolute_windows_path,
+    resolve_windows_bare_candidate_name, verify_windows_pe_file,
+};
 use self::resolve::{resolve_primary_executable, resolve_working_directory};
+#[cfg(windows)]
+pub use self::windows_env::capture_native_windows_env;
+pub use self::windows_env::{
+    build_windows_command_line, compare_utf16_ordinal_ignore_case,
+    compare_utf16_ordinal_ignore_case_portable, eq_str_windows_env,
+    eq_utf16_ordinal_ignore_case, find_utf16_env_value,
+    parse_windows_env_block_utf16, quote_windows_arg,
+    serialize_windows_env_block_utf16, str_to_utf16,
+};
 use crate::error::{Result, RevolverError};
 
 /// Minimum permitted `--shutdown-timeout-ms` value in milliseconds.
@@ -246,8 +260,25 @@ impl ProxyConfig {
     /// environment option, or primary executable fails startup validation.
     pub fn from_cli(cli: CliArgs) -> Result<Self> {
         let base_cwd = env::current_dir()?;
-        let ambient: BTreeMap<String, String> = env::vars().collect();
-        Self::from_cli_with_context(cli, &base_cwd, &ambient)
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+
+            let native_env = windows_env::capture_native_windows_env()?;
+            let ambient_path =
+                windows_env::find_utf16_env_value(&native_env, "PATH")
+                    .map(OsString::from_wide);
+            Self::from_cli_with_startup_path(
+                cli,
+                &base_cwd,
+                ambient_path.as_deref(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let ambient: BTreeMap<String, String> = env::vars().collect();
+            Self::from_cli_with_context(cli, &base_cwd, &ambient)
+        }
     }
 
     /// Builds and validates a [`ProxyConfig`] against an explicit working
@@ -261,6 +292,22 @@ impl ProxyConfig {
         cli: CliArgs,
         base_cwd: &Path,
         ambient_env: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let ambient_path = if cfg!(windows) {
+            ambient_env
+                .iter()
+                .find(|(k, _)| eq_str_windows_env(k, "PATH"))
+                .map(|(_, v)| OsStr::new(v.as_str()))
+        } else {
+            ambient_env.get("PATH").map(|v| OsStr::new(v.as_str()))
+        };
+        Self::from_cli_with_startup_path(cli, base_cwd, ambient_path)
+    }
+
+    fn from_cli_with_startup_path(
+        cli: CliArgs,
+        base_cwd: &Path,
+        ambient_path: Option<&OsStr>,
     ) -> Result<Self> {
         validate_platform_overrides(&cli)?;
         validate_timeouts(&cli)?;
@@ -293,10 +340,15 @@ impl ProxyConfig {
             &cli.inherit_envvars,
             &cli.assign_envvars,
         )?;
-        let startup_path = assign_envvars
-            .get("PATH")
-            .or_else(|| ambient_env.get("PATH"))
-            .map(String::as_str);
+        let assigned_path = if cfg!(windows) {
+            assign_envvars
+                .iter()
+                .find(|(k, _)| eq_str_windows_env(k, "PATH"))
+                .map(|(_, v)| OsStr::new(v.as_str()))
+        } else {
+            assign_envvars.get("PATH").map(|v| OsStr::new(v.as_str()))
+        };
+        let startup_path = assigned_path.or(ambient_path);
         let resolved_command =
             resolve_primary_executable(raw_command, &cwd, startup_path)?;
         let clear_environment =
@@ -364,6 +416,48 @@ impl ProxyConfig {
             runtime_env,
         )
     }
+
+    /// Resolves and authorizes the materialized Windows child environment
+    /// directly over native ordered UTF-16 `(name, value)` entries without
+    /// UTF-8 conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevolverError::PolicyViolation`] if runtime environment
+    /// overrides are disabled, contain invalid variable names or values,
+    /// contain equivalent conflicting keys, or fail `--envvar-regex`.
+    pub fn resolve_windows_environment_utf16(
+        &self,
+        native_ambient: &[(Vec<u16>, Vec<u16>)],
+        runtime_env: Option<&[(String, Option<String>)]>,
+    ) -> Result<Vec<(Vec<u16>, Vec<u16>)>> {
+        policy::resolve_windows_environment_utf16(
+            self.clear_environment,
+            &self.inherit_envvars,
+            &self.assign_envvars,
+            &self.environment_policy,
+            native_ambient,
+            runtime_env,
+        )
+    }
+}
+
+/// Validates startup `--inherit-envvar` and `--assign-envvar` arguments using
+/// Windows UTF-16 ordinal case-insensitive equivalence regardless of host OS.
+///
+/// # Errors
+///
+/// Returns [`RevolverError::InvalidConfig`] on invalid syntax, invalid
+/// variable names/values, duplicate names, or case-insensitive collisions.
+pub fn validate_windows_startup_environment(
+    raw_inherits: &[String],
+    raw_assigns: &[String],
+) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    policy::parse_startup_environment_with_mode(
+        raw_inherits,
+        raw_assigns,
+        true,
+    )
 }
 
 fn validate_platform_overrides(cli: &CliArgs) -> Result<()> {

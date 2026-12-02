@@ -30,8 +30,8 @@ use crate::process::{
 };
 use crate::protocol::{
     BoundedLine, CHANNEL_CAPACITY, InternalIdAllocator, MAX_FRAME_BYTES,
-    RequestIdKey, build_restart_tool, encode_frame, parse_frame,
-    read_bounded_line,
+    ParsedClientFrame, RequestIdKey, build_restart_tool, encode_frame,
+    parse_client_frame, read_bounded_line,
 };
 
 /// Exit codes returned by [`ProxySession::run`].
@@ -287,7 +287,7 @@ impl<R: ProxyRuntime + 'static> ProxySession<R> {
 }
 
 pub(super) enum ClientInput {
-    Frame(Value),
+    Frame(ParsedClientFrame),
     InvalidJson(String),
     Oversized,
     Eof,
@@ -716,8 +716,8 @@ where
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let msg = match parse_frame(&line) {
-                        Ok(v) => ClientInput::Frame(v),
+                    let msg = match parse_client_frame(&line) {
+                        Ok(parsed) => ClientInput::Frame(parsed),
                         Err(err) => ClientInput::InvalidJson(err.to_string()),
                     };
                     if tx.send(msg).await.is_err() {

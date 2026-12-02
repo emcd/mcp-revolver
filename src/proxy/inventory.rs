@@ -552,11 +552,11 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 warn!(%err, "ignoring invalid JSON line during wait");
                 false
             },
-            ClientInput::Frame(msg) => {
+            ClientInput::Frame(frame) => {
                 if self.restart_in_progress
                     && let ClientMessageKind::ToolsCall {
                         id, tool_name, ..
-                    } = classify_client_message(&msg)
+                    } = classify_client_message(&frame.value)
                     && tool_name == self.config.tool_name
                 {
                     let resp = self.concurrent_restart_response(id);
@@ -564,9 +564,9 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     return false;
                 }
                 if self.deferred_client.len() < CHANNEL_CAPACITY {
-                    self.deferred_client.push_back(ClientInput::Frame(msg));
-                } else if let Some(id) = msg.get("id").cloned()
-                    && msg.get("method").is_some()
+                    self.deferred_client.push_back(ClientInput::Frame(frame));
+                } else if let Some(id) = frame.value.get("id").cloned()
+                    && frame.value.get("method").is_some()
                 {
                     let err = build_error_response(
                         id,

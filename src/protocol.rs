@@ -1,12 +1,15 @@
 //! Raw JSON-RPC 2.0 newline-delimited framing, message classification,
 //! capability augmentation/compatibility, and restart tool builders.
 
+mod intake;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
+pub use self::intake::{ParsedClientFrame, parse_client_frame};
 use crate::error::{Result, RevolverError};
 
 /// Maximum permitted JSON-RPC frame size in bytes (16 MiB).

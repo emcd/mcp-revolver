@@ -1,7 +1,7 @@
 ## 1. Dependencies & Platform Gate
 
-- [ ] 1.1 Add `[target.'cfg(windows)'.dependencies]` `windows-sys = "0.59"` with minimal Win32 feature flags (`Win32_Foundation`, `Win32_Globalization`, `Win32_Security`, `Win32_Security_Authorization`, `Win32_Storage_FileSystem`, `Win32_System_Environment`, `Win32_System_IO`, `Win32_System_JobObjects`, `Win32_System_Memory`, `Win32_System_Pipes`, `Win32_System_SystemInformation`, `Win32_System_Threading`) in `Cargo.toml` and update `Cargo.lock`.
-- [ ] 1.2 Lift the non-Unix runtime override fail-closed gate in `src/cli.rs` to `#[cfg(not(any(unix, windows)))]`.
+- [x] 1.1 Add `[target.'cfg(windows)'.dependencies]` `windows-sys = "0.59"` with minimal Win32 feature flags (`Win32_Foundation`, `Win32_Globalization`, `Win32_Security`, `Win32_Security_Authorization`, `Win32_Storage_FileSystem`, `Win32_System_Environment`, `Win32_System_IO`, `Win32_System_JobObjects`, `Win32_System_Memory`, `Win32_System_Pipes`, `Win32_System_SystemInformation`, `Win32_System_Threading`) in `Cargo.toml` and update `Cargo.lock`.
+- [x] 1.2 Lift the non-Unix runtime override fail-closed gate in `src/cli.rs` to `#[cfg(not(any(unix, windows)))]`.
 
 ## 2. Windows Executable Pinning & Environment Semantics
 

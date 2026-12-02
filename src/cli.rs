@@ -367,7 +367,7 @@ impl ProxyConfig {
 }
 
 fn validate_platform_overrides(cli: &CliArgs) -> Result<()> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         if cli.allow_arguments
             || cli.arguments_regex.is_some()
@@ -376,12 +376,12 @@ fn validate_platform_overrides(cli: &CliArgs) -> Result<()> {
         {
             return Err(RevolverError::InvalidConfig(
                 "runtime argument and environment overrides are only \
-                 supported on Unix platforms"
+                 supported on Unix and Windows platforms"
                     .to_string(),
             ));
         }
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _ = cli;
     Ok(())
 }

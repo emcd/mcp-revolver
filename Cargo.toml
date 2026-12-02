@@ -6,11 +6,22 @@ authors = []
 license = "Apache-2.0"
 repository = "https://github.com/emcd/mcp-revolver"
 homepage = "https://github.com/emcd/mcp-revolver"
+documentation = "https://docs.rs/mcp-revolver"
+readme = "README.md"
 keywords = ["mcp", "json-rpc", "proxy", "stdio", "development"]
 categories = ["command-line-utilities", "development-tools"]
 default-run = "mcp-revolver"
 edition = "2024"
 rust-version = "1.98"
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/CHANGELOG.md",
+    "/README.md",
+    "/LICENSE.txt",
+    "/documentation/usage.md",
+]
 
 [lib]
 name = "mcp_revolver"

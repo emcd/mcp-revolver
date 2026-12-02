@@ -16,8 +16,8 @@ use crate::cli::DiscoverMode;
 use crate::process::TeardownOutcome;
 use crate::protocol::{
     ChildMessageKind, ClientMessageKind, ERR_INTERNAL, ERR_METHOD_NOT_FOUND,
-    ERR_SERVER, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, RequestIdKey,
-    augment_response_capabilities, build_error_response,
+    ERR_SERVER, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, ParsedClientFrame,
+    RequestIdKey, augment_response_capabilities, build_error_response,
     build_tool_call_response, classify_child_message, classify_client_message,
     extract_protocol_version, extract_supported_versions, inject_restart_tool,
     is_method_not_found_error, parse_frame,
@@ -277,13 +277,24 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             ClientInput::InvalidJson(err) => {
                 warn!(%err, "ignoring invalid JSON line from upstream stdin");
             },
-            ClientInput::Frame(msg) => {
-                self.handle_client_message(msg).await;
+            ClientInput::Frame(frame) => {
+                self.handle_client_frame(frame).await;
             },
         }
     }
 
-    async fn handle_client_message(&mut self, msg: Value) {
+    async fn handle_client_frame(&mut self, frame: ParsedClientFrame) {
+        if let Some(dup_err) = frame.duplicate_key_error.as_deref()
+            && frame.targets_tool(&self.config.tool_name)
+        {
+            if let Some(id) = frame.value.get("id").cloned() {
+                let resp =
+                    self.failure_response(id, "validation", dup_err, None);
+                let _ = self.send_upstream(&resp).await;
+            }
+            return;
+        }
+        let msg = frame.value;
         match classify_client_message(&msg) {
             ClientMessageKind::Discover { id } => {
                 self.handle_client_discover(id, msg).await;

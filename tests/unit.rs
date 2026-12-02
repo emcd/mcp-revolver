@@ -8,3 +8,5 @@ mod process;
 mod process_ownership;
 #[path = "unit/protocol.rs"]
 mod protocol;
+#[path = "unit/windows_portable.rs"]
+mod windows_portable;

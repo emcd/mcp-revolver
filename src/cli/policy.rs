@@ -1,9 +1,14 @@
 //! Runtime argument and environment override policies and validators.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use regex::{Regex, RegexBuilder};
 
+use super::windows_env::{
+    compare_utf16_ordinal_ignore_case, eq_str_windows_env,
+    eq_utf16_ordinal_ignore_case, remove_utf16_env_entry, str_to_utf16,
+    upsert_utf16_env_entry,
+};
 use crate::error::{Result, RevolverError};
 
 /// Policy governing runtime `arguments` overrides on `restart_server`.
@@ -145,7 +150,20 @@ pub(super) fn parse_startup_environment(
     raw_inherits: &[String],
     raw_assigns: &[String],
 ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-    let mut seen_inherits = BTreeSet::new();
+    parse_startup_environment_with_mode(
+        raw_inherits,
+        raw_assigns,
+        cfg!(windows),
+    )
+}
+
+pub(crate) fn parse_startup_environment_with_mode(
+    raw_inherits: &[String],
+    raw_assigns: &[String],
+    windows_case_insensitive: bool,
+) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+    let mut seen_inherits: Vec<String> =
+        Vec::with_capacity(raw_inherits.len());
     let mut inherits = Vec::with_capacity(raw_inherits.len());
     for name in raw_inherits {
         if !is_valid_env_name(name) {
@@ -153,13 +171,17 @@ pub(super) fn parse_startup_environment(
                 "invalid --inherit-envvar name: '{name}'"
             )));
         }
-        if !seen_inherits.insert(name.clone()) {
+        if seen_inherits.iter().any(|existing| {
+            env_names_equal(existing, name, windows_case_insensitive)
+        }) {
             return Err(RevolverError::InvalidConfig(format!(
                 "duplicate --inherit-envvar name: '{name}'"
             )));
         }
+        seen_inherits.push(name.clone());
         inherits.push(name.clone());
     }
+    let mut seen_assigns: Vec<String> = Vec::with_capacity(raw_assigns.len());
     let mut assigns = BTreeMap::new();
     for entry in raw_assigns {
         let Some((name, value)) = entry.split_once('=') else {
@@ -178,14 +200,36 @@ pub(super) fn parse_startup_environment(
                  '{name}'"
             )));
         }
-        if seen_inherits.contains(name) {
+        if seen_inherits.iter().any(|existing| {
+            env_names_equal(existing, name, windows_case_insensitive)
+        }) {
             return Err(RevolverError::InvalidConfig(format!(
                 "--inherit-envvar and --assign-envvar collide on '{name}'"
             )));
         }
+        if seen_assigns.iter().any(|existing| {
+            env_names_equal(existing, name, windows_case_insensitive)
+        }) {
+            return Err(RevolverError::InvalidConfig(format!(
+                "duplicate --assign-envvar name: '{name}'"
+            )));
+        }
+        seen_assigns.push(name.to_string());
         assigns.insert(name.to_string(), value.to_string());
     }
     Ok((inherits, assigns))
+}
+
+fn env_names_equal(
+    lhs: &str,
+    rhs: &str,
+    windows_case_insensitive: bool,
+) -> bool {
+    if windows_case_insensitive {
+        eq_str_windows_env(lhs, rhs)
+    } else {
+        lhs == rhs
+    }
 }
 
 pub(super) fn resolve_arguments(
@@ -235,24 +279,218 @@ pub(super) fn resolve_environment(
     ambient: &BTreeMap<String, String>,
     runtime_env: Option<&BTreeMap<String, Option<String>>>,
 ) -> Result<BTreeMap<String, String>> {
+    resolve_environment_with_mode(
+        clear_environment,
+        inherit_envvars,
+        assign_envvars,
+        policy,
+        ambient,
+        runtime_env,
+        cfg!(windows),
+    )
+}
+
+pub(crate) fn resolve_environment_with_mode(
+    clear_environment: bool,
+    inherit_envvars: &[String],
+    assign_envvars: &BTreeMap<String, String>,
+    policy: &EnvironmentPolicy,
+    ambient: &BTreeMap<String, String>,
+    runtime_env: Option<&BTreeMap<String, Option<String>>>,
+    windows_case_insensitive: bool,
+) -> Result<BTreeMap<String, String>> {
     let mut resolved = if clear_environment {
         let mut filtered = BTreeMap::new();
         for name in inherit_envvars {
-            if let Some(value) = ambient.get(name) {
+            if windows_case_insensitive {
+                if let Some((orig_k, value)) =
+                    ambient.iter().find(|(k, _)| eq_str_windows_env(k, name))
+                {
+                    upsert_btree_env(
+                        &mut filtered,
+                        orig_k.clone(),
+                        value.clone(),
+                        true,
+                    );
+                }
+            } else if let Some(value) = ambient.get(name) {
                 filtered.insert(name.clone(), value.clone());
             }
         }
         filtered
+    } else if windows_case_insensitive {
+        let mut deduped = BTreeMap::new();
+        for (k, v) in ambient {
+            upsert_btree_env(&mut deduped, k.clone(), v.clone(), true);
+        }
+        deduped
     } else {
         ambient.clone()
     };
     for (name, value) in assign_envvars {
-        resolved.insert(name.clone(), value.clone());
+        upsert_btree_env(
+            &mut resolved,
+            name.clone(),
+            value.clone(),
+            windows_case_insensitive,
+        );
     }
     let Some(overrides) = runtime_env else {
         return Ok(resolved);
     };
-    match policy {
+    let entries: Vec<(String, Option<String>)> = overrides
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    validate_runtime_env_entries(&entries, policy, windows_case_insensitive)?;
+    for (name, value_opt) in &entries {
+        match value_opt {
+            Some(value) => {
+                upsert_btree_env(
+                    &mut resolved,
+                    name.clone(),
+                    value.clone(),
+                    windows_case_insensitive,
+                );
+            },
+            None => {
+                remove_btree_env(
+                    &mut resolved,
+                    name,
+                    windows_case_insensitive,
+                );
+            },
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolves a Windows child environment directly over native ordered UTF-16
+/// `(name, value)` entries without UTF-8 conversion.
+///
+/// Preserves ambient Unicode variable names, unpaired UTF-16 surrogates, and
+/// `=X:` drive-cwd pseudo-variables while applying `--clear-environment`,
+/// `--inherit-envvar`, `--assign-envvar`, and authorized runtime `environment`
+/// overrides/deletions under Windows UTF-16 ordinal case-insensitive
+/// equivalence (`CompareStringOrdinal(..., bIgnoreCase = TRUE)`).
+///
+/// # Errors
+///
+/// Returns [`RevolverError::PolicyViolation`] if runtime environment overrides
+/// are disabled, contain invalid variable names or values, contain equivalent
+/// conflicting keys (set/set, set/null, or null/null), or fail
+/// `--envvar-regex`.
+pub(super) fn resolve_windows_environment_utf16(
+    clear_environment: bool,
+    inherit_envvars: &[String],
+    assign_envvars: &BTreeMap<String, String>,
+    policy: &EnvironmentPolicy,
+    native_ambient: &[(Vec<u16>, Vec<u16>)],
+    runtime_env: Option<&[(String, Option<String>)]>,
+) -> Result<Vec<(Vec<u16>, Vec<u16>)>> {
+    if let Some(entries) = runtime_env {
+        validate_runtime_env_entries(entries, policy, true)?;
+    }
+
+    let mut resolved: Vec<(Vec<u16>, Vec<u16>)> = if clear_environment {
+        let mut filtered = Vec::new();
+        for name in inherit_envvars {
+            let target = str_to_utf16(name);
+            if let Some((orig_k, orig_v)) = native_ambient
+                .iter()
+                .rev()
+                .find(|(k, _)| eq_utf16_ordinal_ignore_case(k, &target))
+            {
+                upsert_utf16_env_entry(
+                    &mut filtered,
+                    orig_k.clone(),
+                    orig_v.clone(),
+                );
+            }
+        }
+        filtered
+    } else {
+        let mut deduped = Vec::with_capacity(native_ambient.len());
+        for (k, v) in native_ambient {
+            upsert_utf16_env_entry(&mut deduped, k.clone(), v.clone());
+        }
+        deduped
+    };
+
+    for (name, value) in assign_envvars {
+        upsert_utf16_env_entry(
+            &mut resolved,
+            str_to_utf16(name),
+            str_to_utf16(value),
+        );
+    }
+
+    if let Some(entries) = runtime_env {
+        for (name, value_opt) in entries {
+            let key_u16 = str_to_utf16(name);
+            match value_opt {
+                Some(value) => {
+                    upsert_utf16_env_entry(
+                        &mut resolved,
+                        key_u16,
+                        str_to_utf16(value),
+                    );
+                },
+                None => {
+                    remove_utf16_env_entry(&mut resolved, &key_u16);
+                },
+            }
+        }
+    }
+
+    resolved.sort_by(|(a, _), (b, _)| compare_utf16_ordinal_ignore_case(a, b));
+    Ok(resolved)
+}
+
+fn upsert_btree_env(
+    map: &mut BTreeMap<String, String>,
+    name: String,
+    value: String,
+    windows_case_insensitive: bool,
+) {
+    if windows_case_insensitive {
+        let matching: Vec<String> = map
+            .keys()
+            .filter(|k| eq_str_windows_env(k, &name))
+            .cloned()
+            .collect();
+        for old in matching {
+            map.remove(&old);
+        }
+    }
+    map.insert(name, value);
+}
+
+fn remove_btree_env(
+    map: &mut BTreeMap<String, String>,
+    name: &str,
+    windows_case_insensitive: bool,
+) {
+    if windows_case_insensitive {
+        let matching: Vec<String> = map
+            .keys()
+            .filter(|k| eq_str_windows_env(k, name))
+            .cloned()
+            .collect();
+        for old in matching {
+            map.remove(&old);
+        }
+    } else {
+        map.remove(name);
+    }
+}
+
+fn validate_runtime_env_entries(
+    entries: &[(String, Option<String>)],
+    policy: &EnvironmentPolicy,
+    windows_case_insensitive: bool,
+) -> Result<()> {
+    let regex_guard = match policy {
         EnvironmentPolicy::Disabled => {
             return Err(RevolverError::PolicyViolation(
                 "runtime 'environment' overrides are disabled; configure \
@@ -260,18 +498,47 @@ pub(super) fn resolve_environment(
                     .to_string(),
             ));
         },
-        EnvironmentPolicy::AllowUnconstrained => {
-            apply_runtime_env_overrides(&mut resolved, overrides, None)?;
-        },
+        EnvironmentPolicy::AllowUnconstrained => None,
         EnvironmentPolicy::Regex { pattern, compiled } => {
-            apply_runtime_env_overrides(
-                &mut resolved,
-                overrides,
-                Some((pattern.as_str(), compiled)),
-            )?;
+            Some((pattern.as_str(), compiled))
         },
+    };
+    let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
+    for (name, value_opt) in entries {
+        if !is_valid_env_name(name) {
+            return Err(RevolverError::PolicyViolation(format!(
+                "invalid environment variable name: '{name}'"
+            )));
+        }
+        if let Some(prev) = seen
+            .iter()
+            .copied()
+            .find(|prev| env_names_equal(prev, name, windows_case_insensitive))
+        {
+            return Err(RevolverError::PolicyViolation(format!(
+                "conflicting equivalent runtime environment keys '{prev}' and \
+                 '{name}'"
+            )));
+        }
+        seen.push(name.as_str());
+        if let Some((pattern, compiled)) = regex_guard
+            && !compiled.is_match(name)
+        {
+            return Err(RevolverError::PolicyViolation(format!(
+                "environment variable '{name}' does not match \
+                 --envvar-regex '{pattern}'"
+            )));
+        }
+        if let Some(value) = value_opt
+            && !is_valid_env_value(value)
+        {
+            return Err(RevolverError::PolicyViolation(format!(
+                "environment variable '{name}' value contains disallowed \
+                 control characters"
+            )));
+        }
     }
-    Ok(resolved)
+    Ok(())
 }
 
 fn validate_injective_tokens(args: &[String]) -> Result<()> {
@@ -295,47 +562,6 @@ fn validate_injective_tokens(args: &[String]) -> Result<()> {
                      whitespace byte 0x{byte:02x} under --arguments-regex"
                 )));
             }
-        }
-    }
-    Ok(())
-}
-
-fn apply_runtime_env_overrides(
-    resolved: &mut BTreeMap<String, String>,
-    overrides: &BTreeMap<String, Option<String>>,
-    regex_guard: Option<(&str, &Regex)>,
-) -> Result<()> {
-    for (name, value_opt) in overrides {
-        if !is_valid_env_name(name) {
-            return Err(RevolverError::PolicyViolation(format!(
-                "invalid environment variable name: '{name}'"
-            )));
-        }
-        if let Some((pattern, compiled)) = regex_guard
-            && !compiled.is_match(name)
-        {
-            return Err(RevolverError::PolicyViolation(format!(
-                "environment variable '{name}' does not match \
-                 --envvar-regex '{pattern}'"
-            )));
-        }
-        if let Some(value) = value_opt
-            && !is_valid_env_value(value)
-        {
-            return Err(RevolverError::PolicyViolation(format!(
-                "environment variable '{name}' value contains disallowed \
-                 control characters"
-            )));
-        }
-    }
-    for (name, value_opt) in overrides {
-        match value_opt {
-            Some(value) => {
-                resolved.insert(name.clone(), value.clone());
-            },
-            None => {
-                resolved.remove(name);
-            },
         }
     }
     Ok(())

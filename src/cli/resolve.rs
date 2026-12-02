@@ -1,11 +1,21 @@
 //! Working directory resolution and startup primary executable pinning.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Result, RevolverError};
+
+/// Maximum `e_lfanew` offset accepted by the diagnostic PE header preflight
+/// (16 MiB).
+const MAX_PE_HEADER_OFFSET: u64 = 16 * 1024 * 1024;
+
+/// Disallowed Windows script and shortcut extensions rejected as primary
+/// `<command>` executables.
+const DISALLOWED_WINDOWS_EXTENSIONS: &[&str] =
+    &["bat", "cmd", "pif", "ps1", "vbs", "js"];
 
 pub(super) fn resolve_working_directory(
     base_cwd: &Path,
@@ -39,7 +49,7 @@ pub(super) fn resolve_working_directory(
 pub(super) fn resolve_primary_executable(
     command: &str,
     cwd: &Path,
-    startup_path: Option<&str>,
+    startup_path: Option<&OsStr>,
 ) -> Result<PathBuf> {
     if command.is_empty() || command.contains('\0') {
         return Err(RevolverError::InvalidExecutable {
@@ -49,8 +59,9 @@ pub(super) fn resolve_primary_executable(
         });
     }
     let raw_path = Path::new(command);
-    let has_separator =
-        command.contains('/') || (cfg!(windows) && command.contains('\\'));
+    let has_separator = command.contains('/')
+        || (cfg!(windows)
+            && (command.contains('\\') || has_windows_drive_prefix(command)));
     let candidate = if has_separator {
         let joined = if raw_path.is_absolute() {
             raw_path.to_path_buf()
@@ -65,11 +76,54 @@ pub(super) fn resolve_primary_executable(
     Ok(candidate)
 }
 
+fn has_windows_drive_prefix(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validates and normalizes a bare Windows `<command>` name into the single
+/// `.exe` filename to probe in startup `PATH`.
+///
+/// Rejects script and shortcut extensions (`.bat`, `.cmd`, `.pif`, `.ps1`,
+/// `.vbs`, `.js`) and any non-`.exe` extension rather than consulting
+/// `PATHEXT`.
+///
+/// # Errors
+///
+/// Returns [`RevolverError::InvalidExecutable`] when `command` has a
+/// disallowed script or shortcut extension.
+pub fn resolve_windows_bare_candidate_name(command: &str) -> Result<String> {
+    if let Some(ext) = Path::new(command).extension().and_then(OsStr::to_str) {
+        if ext.eq_ignore_ascii_case("exe") {
+            return Ok(command.to_string());
+        }
+        if DISALLOWED_WINDOWS_EXTENSIONS
+            .iter()
+            .any(|bad| ext.eq_ignore_ascii_case(bad))
+        {
+            return Err(RevolverError::InvalidExecutable {
+                command: command.to_string(),
+                reason: format!(
+                    "Windows primary executables must be native PE '.exe' \
+                     binaries; '.{ext}' scripts/shortcuts are not supported \
+                     (invoke via an interpreter .exe instead)"
+                ),
+            });
+        }
+    }
+    Ok(format!("{command}.exe"))
+}
+
 fn search_in_startup_path(
     command: &str,
     cwd: &Path,
-    startup_path: Option<&str>,
+    startup_path: Option<&OsStr>,
 ) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let probe_name = resolve_windows_bare_candidate_name(command)?;
+    #[cfg(not(windows))]
+    let probe_name = command.to_string();
+
     let Some(path_var) = startup_path else {
         return Err(RevolverError::InvalidExecutable {
             command: command.to_string(),
@@ -85,7 +139,7 @@ fn search_in_startup_path(
         } else {
             cwd.join(dir)
         };
-        let candidate = normalize_absolute_path(&base.join(command));
+        let candidate = normalize_absolute_path(&base.join(&probe_name));
         if is_executable_regular_file(&candidate) {
             return Ok(candidate);
         }
@@ -124,7 +178,13 @@ fn is_executable_regular_file(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         metadata.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        path.extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         true
     }
@@ -153,6 +213,131 @@ fn verify_executable_file(command: &str, path: &Path) -> Result<()> {
             });
         }
         verify_unix_executable_header(command, path)?;
+    }
+    #[cfg(windows)]
+    {
+        verify_windows_pe_file(command, path)?;
+    }
+    Ok(())
+}
+
+/// Runs the bounded diagnostic Windows native PE `.exe` verification on
+/// `path`.
+///
+/// Confirms that `path` is a regular file ending in `.exe` (ASCII
+/// case-insensitively), begins with the `MZ` DOS magic, and contains a valid
+/// `PE\0\0` signature at the bounded `e_lfanew` offset. This is a diagnostic
+/// fail-fast check (not a TOCTOU-free byte-identity proof); launch-time
+/// enforcement additionally relies on explicit `lpApplicationName` passed to
+/// `CreateProcessW`.
+///
+/// # Errors
+///
+/// Returns [`RevolverError::InvalidExecutable`] when `path` is not a regular
+/// `.exe` file with a valid PE header.
+pub fn verify_windows_pe_file(command: &str, path: &Path) -> Result<()> {
+    let ext = path.extension().and_then(OsStr::to_str);
+    if !ext.is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "'{}' is not a native '.exe' executable (script/shortcut \
+                 wrappers such as .bat, .cmd, .pif, .ps1, .vbs, and .js are \
+                 rejected)",
+                path.display()
+            ),
+        });
+    }
+    let metadata = fs::metadata(path).map_err(|err| {
+        RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!("cannot stat '{}': {err}", path.display()),
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!("'{}' is not a regular file", path.display()),
+        });
+    }
+    let file_len = metadata.len();
+    if file_len < 64 {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "'{}' is too small to be a valid Windows PE executable",
+                path.display()
+            ),
+        });
+    }
+    let mut file =
+        File::open(path).map_err(|err| RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!("cannot open '{}': {err}", path.display()),
+        })?;
+    let mut dos_header = [0u8; 64];
+    file.read_exact(&mut dos_header).map_err(|err| {
+        RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "cannot read DOS header of '{}': {err}",
+                path.display()
+            ),
+        }
+    })?;
+    if dos_header[0..2] != *b"MZ" {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "'{}' lacks Windows PE 'MZ' magic header",
+                path.display()
+            ),
+        });
+    }
+    let e_lfanew = u64::from(u32::from_le_bytes([
+        dos_header[60],
+        dos_header[61],
+        dos_header[62],
+        dos_header[63],
+    ]));
+    if !(64..=MAX_PE_HEADER_OFFSET).contains(&e_lfanew)
+        || e_lfanew.saturating_add(4) > file_len
+    {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "'{}' has invalid PE header offset ({e_lfanew})",
+                path.display()
+            ),
+        });
+    }
+    file.seek(SeekFrom::Start(e_lfanew)).map_err(|err| {
+        RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "cannot seek to PE header in '{}': {err}",
+                path.display()
+            ),
+        }
+    })?;
+    let mut pe_sig = [0u8; 4];
+    file.read_exact(&mut pe_sig).map_err(|err| {
+        RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "cannot read PE signature of '{}': {err}",
+                path.display()
+            ),
+        }
+    })?;
+    if pe_sig != *b"PE\0\0" {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "'{}' lacks valid Windows 'PE\\0\\0' signature",
+                path.display()
+            ),
+        });
     }
     Ok(())
 }

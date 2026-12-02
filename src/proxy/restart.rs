@@ -410,9 +410,9 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
     async fn reject_deferred_concurrent_restarts(&mut self) {
         let mut kept = VecDeque::with_capacity(self.deferred_client.len());
         while let Some(item) = self.deferred_client.pop_front() {
-            if let ClientInput::Frame(ref msg) = item
+            if let ClientInput::Frame(ref frame) = item
                 && let ClientMessageKind::ToolsCall { id, tool_name, .. } =
-                    classify_client_message(msg)
+                    classify_client_message(&frame.value)
                 && tool_name == self.config.tool_name
             {
                 let resp = self.concurrent_restart_response(id);
@@ -565,7 +565,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
     }
 
-    fn failure_response(
+    pub(super) fn failure_response(
         &self,
         id: Value,
         phase: &str,

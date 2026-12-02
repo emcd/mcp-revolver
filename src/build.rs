@@ -118,8 +118,30 @@ async fn run_unix_build(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> BuildOutcome {
     let (mut handle, mut output_pipe) =
-        match crate::process::spawn_build_shell(command, cwd, ambient_env) {
+        match crate::process::spawn_build_shell(
+            command,
+            cwd,
+            ambient_env,
+            shutdown_timeout,
+        )
+        .await
+        {
             Ok(pair) => pair,
+            Err(crate::error::RevolverError::TeardownUnconfirmed {
+                pgid,
+                reason,
+                ..
+            }) => {
+                return BuildOutcome {
+                    ran: true,
+                    exit_code: 124,
+                    timed_out: false,
+                    cancelled: false,
+                    output_tail: reason.clone(),
+                    teardown_unconfirmed_pgid: Some(pgid),
+                    teardown_reason: Some(reason),
+                };
+            },
             Err(err) => {
                 return BuildOutcome {
                     ran: true,

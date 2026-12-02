@@ -24,7 +24,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::build::{BuildOutcome, run_build_command};
 use crate::cli::ProxyConfig;
-use crate::error::Result;
+use crate::error::{Result, RevolverError};
 use crate::process::{
     ChildProcess, PollExitOutcome, TeardownOutcome, spawn_child_process,
 };
@@ -60,18 +60,22 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// execution so production runs real OS processes while integration tests can
 /// deterministically exercise unconfirmed teardown latches.
 pub trait ProxyRuntime: Send + Sync {
-    /// Spawns a child server process using the pinned executable path.
+    /// Spawns a child server process using the pinned executable path, using
+    /// `teardown_timeout` if post-spawn stream setup fails after `execve`.
     ///
     /// # Errors
     ///
-    /// Returns [`RevolverError::ProcessSpawn`] if process launch fails.
-    fn spawn_child(
-        &self,
-        executable: &Path,
-        args: &[String],
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-    ) -> Result<ChildProcess>;
+    /// Returns [`RevolverError::ProcessSpawn`] if launch or stream setup fails
+    /// with confirmed cleanup, or [`RevolverError::TeardownUnconfirmed`] if
+    /// post-spawn cleanup cannot be confirmed.
+    fn spawn_child<'a>(
+        &'a self,
+        executable: &'a Path,
+        args: &'a [String],
+        cwd: &'a Path,
+        env: &'a BTreeMap<String, String>,
+        teardown_timeout: Duration,
+    ) -> BoxFuture<'a, Result<ChildProcess>>;
 
     /// Executes bounded identity-anchored teardown of a child process.
     fn teardown_child<'a>(
@@ -98,14 +102,21 @@ pub trait ProxyRuntime: Send + Sync {
 pub struct SystemProxyRuntime;
 
 impl ProxyRuntime for SystemProxyRuntime {
-    fn spawn_child(
-        &self,
-        executable: &Path,
-        args: &[String],
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-    ) -> Result<ChildProcess> {
-        spawn_child_process(executable, args, cwd, env)
+    fn spawn_child<'a>(
+        &'a self,
+        executable: &'a Path,
+        args: &'a [String],
+        cwd: &'a Path,
+        env: &'a BTreeMap<String, String>,
+        teardown_timeout: Duration,
+    ) -> BoxFuture<'a, Result<ChildProcess>> {
+        Box::pin(spawn_child_process(
+            executable,
+            args,
+            cwd,
+            env,
+            teardown_timeout,
+        ))
     }
 
     fn teardown_child<'a>(
@@ -513,7 +524,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
     }
 
-    pub(super) fn spawn_initial_child(&mut self) {
+    pub(super) async fn spawn_initial_child(&mut self) {
         let env = match self
             .config
             .resolve_environment(&self.ambient_env, None)
@@ -524,12 +535,17 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 return;
             },
         };
-        match self.runtime.spawn_child(
-            &self.config.resolved_command,
-            &self.config.default_args,
-            &self.config.cwd,
-            &env,
-        ) {
+        match self
+            .runtime
+            .spawn_child(
+                &self.config.resolved_command,
+                &self.config.default_args,
+                &self.config.cwd,
+                &env,
+                self.config.shutdown_timeout,
+            )
+            .await
+        {
             Ok(process) => {
                 info!(
                     pid = process.pid(),
@@ -540,6 +556,25 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     self.tool_inventory_epoch.wrapping_add(1);
                 self.reservation = ToolReservation::Unverified;
                 self.child = Some(ActiveChild::from_process(process));
+            },
+            Err(RevolverError::TeardownUnconfirmed {
+                pgid,
+                source_kind,
+                reason,
+            }) => {
+                error!(
+                    pgid,
+                    source = source_kind,
+                    %reason,
+                    "initial child post-spawn setup failed with unconfirmed \
+                     teardown; latching terminal TeardownUnconfirmed"
+                );
+                self.child_unconfirmed = Some(UnconfirmedRecord {
+                    pgid,
+                    source_kind,
+                    reason,
+                });
+                self.child = None;
             },
             Err(err) => {
                 error!(
@@ -553,7 +588,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
     }
 
     async fn run_loop(&mut self) {
-        self.spawn_initial_child();
+        self.spawn_initial_child().await;
         let mut exit_poll = tokio::time::interval(Duration::from_millis(25));
         exit_poll
             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

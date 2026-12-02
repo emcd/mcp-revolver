@@ -31,15 +31,17 @@ struct UnconfirmedBuildRuntime {
 }
 
 impl ProxyRuntime for UnconfirmedBuildRuntime {
-    fn spawn_child(
-        &self,
-        executable: &Path,
-        args: &[String],
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-    ) -> Result<ChildProcess> {
+    fn spawn_child<'a>(
+        &'a self,
+        executable: &'a Path,
+        args: &'a [String],
+        cwd: &'a Path,
+        env: &'a BTreeMap<String, String>,
+        teardown_timeout: Duration,
+    ) -> BoxFuture<'a, Result<ChildProcess>> {
         self.spawn_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.spawn_child(executable, args, cwd, env)
+        self.inner
+            .spawn_child(executable, args, cwd, env, teardown_timeout)
     }
 
     fn teardown_child<'a>(
@@ -82,15 +84,17 @@ struct UnconfirmedChildTeardownRuntime {
 }
 
 impl ProxyRuntime for UnconfirmedChildTeardownRuntime {
-    fn spawn_child(
-        &self,
-        executable: &Path,
-        args: &[String],
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
-    ) -> Result<ChildProcess> {
+    fn spawn_child<'a>(
+        &'a self,
+        executable: &'a Path,
+        args: &'a [String],
+        cwd: &'a Path,
+        env: &'a BTreeMap<String, String>,
+        teardown_timeout: Duration,
+    ) -> BoxFuture<'a, Result<ChildProcess>> {
         self.spawn_calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.spawn_child(executable, args, cwd, env)
+        self.inner
+            .spawn_child(executable, args, cwd, env, teardown_timeout)
     }
 
     fn teardown_child<'a>(

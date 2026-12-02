@@ -7,4 +7,5 @@ mod integration {
     mod inventory_and_policy;
     mod lifecycle_and_teardown;
     mod protocol_bridge;
+    mod unconfirmed;
 }

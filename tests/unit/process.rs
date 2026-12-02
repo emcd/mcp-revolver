@@ -7,16 +7,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mcp_revolver::build::{BUILD_OUTPUT_TAIL_BYTES, run_build_command};
+use mcp_revolver::error::RevolverError;
+#[cfg(unix)]
+use mcp_revolver::process::{
+    ExecPipeOutcome, ExecStage, LaunchOps, read_exec_status_bounded,
+    resolve_launch_outcome, spawn_child_with_registrar,
+};
 use mcp_revolver::process::{
     GroupProbeOutcome, GroupSignal, ManagedGroupHandle, OwnershipState,
     PollExitOutcome, ProcessOps, ReapOutcome, TeardownOutcome,
-    spawn_child_process,
+    finalize_spawned_or_teardown, spawn_child_process,
 };
 use tempfile::TempDir;
 use tokio::sync::watch;
 
 struct FakeProcessOps {
     signals: Mutex<Vec<(i32, GroupSignal)>>,
+    #[cfg(unix)]
+    direct_kills: Mutex<Vec<i32>>,
     probes: Mutex<Vec<i32>>,
     reap_attempts: Mutex<Vec<i32>>,
     poll_outcome: Mutex<PollExitOutcome>,
@@ -32,6 +40,8 @@ impl FakeProcessOps {
     ) -> Arc<Self> {
         Arc::new(Self {
             signals: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            direct_kills: Mutex::new(Vec::new()),
             probes: Mutex::new(Vec::new()),
             reap_attempts: Mutex::new(Vec::new()),
             poll_outcome: Mutex::new(poll),
@@ -44,12 +54,24 @@ impl FakeProcessOps {
         self.signals.lock().expect("lock").len()
     }
 
+    #[cfg(unix)]
+    fn direct_kill_count(&self) -> usize {
+        self.direct_kills.lock().expect("lock").len()
+    }
+
     fn probe_count(&self) -> usize {
         self.probes.lock().expect("lock").len()
     }
 
     fn reap_count(&self) -> usize {
         self.reap_attempts.lock().expect("lock").len()
+    }
+}
+
+#[cfg(unix)]
+impl LaunchOps for FakeProcessOps {
+    fn kill_pid_direct(&self, pid: i32) {
+        self.direct_kills.lock().expect("lock").push(pid);
     }
 }
 
@@ -179,9 +201,16 @@ async fn launch_time_enoexec_rejects_headerless_text_without_shell_fallback() {
         .expect("chmod +x");
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let err = spawn_child_process(&script, &[], tmp.path(), &env)
-        .err()
-        .expect("direct execve must reject headerless text with ENOEXEC");
+    let err = spawn_child_process(
+        &script,
+        &[],
+        tmp.path(),
+        &env,
+        Duration::from_millis(500),
+    )
+    .await
+    .err()
+    .expect("direct execve must reject headerless text with ENOEXEC");
     let msg = err.to_string();
     assert!(
         msg.contains("Exec format error")
@@ -220,8 +249,15 @@ async fn benign_leader_exits_first_still_terminates_in_group_grandchild() {
         .expect("chmod +x");
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let mut child = spawn_child_process(&script, &[], tmp.path(), &env)
-        .expect("spawn leader-exits-first");
+    let mut child = spawn_child_process(
+        &script,
+        &[],
+        tmp.path(),
+        &env,
+        Duration::from_millis(500),
+    )
+    .await
+    .expect("spawn leader-exits-first");
 
     // Wait briefly until the grandchild PID file appears and leader exits.
     let mut grandchild_pid: Option<i32> = None;
@@ -273,8 +309,15 @@ async fn stubborn_sigterm_ignoring_child_reaped_cleanly_in_reserved_window() {
         .expect("chmod +x");
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let mut child =
-        spawn_child_process(&script, &[], tmp.path(), &env).expect("spawn");
+    let mut child = spawn_child_process(
+        &script,
+        &[],
+        tmp.path(),
+        &env,
+        Duration::from_millis(500),
+    )
+    .await
+    .expect("spawn");
     for _ in 0..100 {
         if ready_file.exists() {
             break;
@@ -368,5 +411,277 @@ async fn build_runner_handles_success_failure_timeout_tail_and_descendants() {
     assert!(
         !pid_exists(gc_pid),
         "build in-group grandchild {gc_pid} must be terminated"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_spawn_setup_fault_confirms_real_child_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let script = tmp.path().join("sleeper");
+    fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("write sleeper");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("chmod +x");
+
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let observed_pid = Arc::new(Mutex::new(None::<i32>));
+    let pid_capture = Arc::clone(&observed_pid);
+
+    let res = spawn_child_with_registrar(
+        &script,
+        &[],
+        tmp.path(),
+        &env,
+        Duration::from_millis(500),
+        move |pid, _stdin, _stdout, _stderr| {
+            *pid_capture.lock().expect("pid lock") = Some(pid);
+            Err("injected post-spawn fd registration fault".to_string())
+        },
+    )
+    .await;
+
+    let err = res.err().expect("injected setup fault must return Err");
+    assert!(
+        matches!(err, RevolverError::ProcessSpawn(ref msg) if msg.contains("injected post-spawn")),
+        "expected confirmed ProcessSpawn error, got: {err:?}"
+    );
+    let spawned_pid = observed_pid
+        .lock()
+        .expect("pid lock")
+        .expect("registrar must run after real execve");
+    assert!(
+        !pid_exists(spawned_pid),
+        "live child pid {spawned_pid} must be terminated and reaped on \
+         post-spawn setup fault"
+    );
+}
+
+#[tokio::test]
+async fn post_spawn_setup_fault_unconfirmed_propagates_terminal_error() {
+    let ops = FakeProcessOps::new(
+        PollExitOutcome::Running,
+        ReapOutcome::StillRunning,
+        GroupProbeOutcome::Absent,
+    );
+    let handle = ManagedGroupHandle::new(55001, 55001, "child", ops.clone());
+
+    let res: mcp_revolver::error::Result<(_, ())> =
+        finalize_spawned_or_teardown(
+            handle,
+            "child",
+            Duration::from_millis(100),
+            || Err("injected post-spawn fd registration fault".to_string()),
+        )
+        .await;
+
+    match res {
+        Err(RevolverError::TeardownUnconfirmed {
+            pgid,
+            source_kind,
+            reason,
+        }) => {
+            assert_eq!(pgid, 55001);
+            assert_eq!(source_kind, "child");
+            assert!(reason.contains("injected post-spawn"));
+        },
+        Err(other) => {
+            panic!("expected TeardownUnconfirmed propagation, got: {other:?}")
+        },
+        Ok(_) => panic!("expected TeardownUnconfirmed error, got Ok"),
+    }
+
+    // Handle was retired and dropped inside finalize_spawned_or_teardown;
+    // verify exactly the anchored TERM+KILL occurred before retirement and
+    // zero extra signals were emitted by Drop.
+    let sigs = ops.signals.lock().expect("signals");
+    assert_eq!(
+        *sigs,
+        vec![(55001, GroupSignal::Term), (55001, GroupSignal::Kill)],
+        "Drop after reap timeout must emit zero additional signals"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_status_pipe_and_launch_promotion_require_affirmative_pgid_proof()
+{
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn make_nonblocking_pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe {
+                libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK)
+            },
+            0
+        );
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    // 1. Bare 0-byte EOF without affirmative sentinel MUST classify as
+    // Ambiguous (pgid_confirmed = false) and MUST NOT promote when parent
+    // setpgid failed; cleanup uses direct-PID kill only (ZERO -pgid signals).
+    let (r, w) = make_nonblocking_pipe();
+    drop(w);
+    let bare_eof =
+        read_exec_status_bounded(r, Duration::from_millis(200)).await;
+    assert!(matches!(
+        bare_eof,
+        ExecPipeOutcome::Ambiguous {
+            pgid_confirmed: false,
+            ..
+        }
+    ));
+
+    let ops_reaped = FakeProcessOps::new(
+        PollExitOutcome::Running,
+        ReapOutcome::Reaped(137),
+        GroupProbeOutcome::Absent,
+    );
+    let res = resolve_launch_outcome(
+        61001,
+        false,
+        bare_eof.clone(),
+        "/bin/demo",
+        "child",
+        Duration::from_millis(100),
+        ops_reaped.clone(),
+    )
+    .await;
+    assert!(
+        matches!(res, Err(RevolverError::ProcessSpawn(_))),
+        "bare EOF with confirmed direct-PID reap must refuse promotion"
+    );
+    assert_eq!(
+        ops_reaped.signal_count(),
+        0,
+        "must emit ZERO -pgid group signals when group ownership is unproven"
+    );
+    assert_eq!(
+        ops_reaped.direct_kill_count(),
+        1,
+        "must kill direct leader PID once before bounded reap"
+    );
+
+    // Same unproven bare EOF when reap times out MUST propagate
+    // TeardownUnconfirmed with ZERO -pgid signals and ZERO Drop signals.
+    let ops_unconfirmed = FakeProcessOps::new(
+        PollExitOutcome::Running,
+        ReapOutcome::StillRunning,
+        GroupProbeOutcome::Absent,
+    );
+    let res_unconf = resolve_launch_outcome(
+        61002,
+        false,
+        bare_eof,
+        "/bin/demo",
+        "child",
+        Duration::from_millis(80),
+        ops_unconfirmed.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            res_unconf,
+            Err(RevolverError::TeardownUnconfirmed { pgid: 61002, .. })
+        ),
+        "reap timeout on unproven launch must propagate TeardownUnconfirmed"
+    );
+    assert_eq!(ops_unconfirmed.signal_count(), 0);
+    assert_eq!(ops_unconfirmed.direct_kill_count(), 1);
+
+    // 2. Affirmative 1-byte post-setpgid sentinel (0xAA) followed by clean EOF
+    // confirms startup and promotes to AnchoredActive even when parent setpgid
+    // lost the race (parent_setpgid_ok == false).
+    let (r, w) = make_nonblocking_pipe();
+    let ready = [0xAA_u8];
+    assert_eq!(
+        unsafe { libc::write(w.as_raw_fd(), ready.as_ptr().cast(), 1) },
+        1
+    );
+    drop(w);
+    let confirmed =
+        read_exec_status_bounded(r, Duration::from_millis(200)).await;
+    assert_eq!(confirmed, ExecPipeOutcome::GroupEstablishedNoExecError);
+    let ops_ok = FakeProcessOps::new(
+        PollExitOutcome::Running,
+        ReapOutcome::Reaped(0),
+        GroupProbeOutcome::Absent,
+    );
+    let promoted = resolve_launch_outcome(
+        61003,
+        false,
+        confirmed,
+        "/bin/demo",
+        "child",
+        Duration::from_millis(100),
+        ops_ok,
+    )
+    .await
+    .expect("affirmative sentinel + EOF must promote");
+    assert_eq!(promoted.ownership_state(), OwnershipState::AnchoredActive);
+    let mut promoted = promoted;
+    assert!(matches!(
+        promoted.teardown(Duration::from_millis(100)).await,
+        TeardownOutcome::Confirmed { .. }
+    ));
+
+    // 3. Complete 5-byte setpgid failure reports ExecStage::Setpgid
+    // (pgid_confirmed = false) and refuses promotion with zero group signals.
+    let (r, w) = make_nonblocking_pipe();
+    let e = libc::EPERM.to_ne_bytes();
+    let frame = [1u8, e[0], e[1], e[2], e[3]];
+    assert_eq!(
+        unsafe {
+            libc::write(w.as_raw_fd(), frame.as_ptr().cast(), frame.len())
+        },
+        5
+    );
+    drop(w);
+    assert_eq!(
+        read_exec_status_bounded(r, Duration::from_millis(200)).await,
+        ExecPipeOutcome::ChildError {
+            stage: ExecStage::Setpgid,
+            errno: libc::EPERM,
+            pgid_confirmed: false,
+        }
+    );
+
+    // 4. Short read and timeout classify as Ambiguous within deadline.
+    let (r, w) = make_nonblocking_pipe();
+    let partial = [4u8, 0x08];
+    assert_eq!(
+        unsafe {
+            libc::write(w.as_raw_fd(), partial.as_ptr().cast(), partial.len())
+        },
+        2
+    );
+    drop(w);
+    assert!(matches!(
+        read_exec_status_bounded(r, Duration::from_millis(200)).await,
+        ExecPipeOutcome::Ambiguous {
+            pgid_confirmed: false,
+            ..
+        }
+    ));
+
+    let (r, _w_held_open) = make_nonblocking_pipe();
+    let start = std::time::Instant::now();
+    let outcome = read_exec_status_bounded(r, Duration::from_millis(80)).await;
+    assert!(matches!(
+        outcome,
+        ExecPipeOutcome::Ambiguous {
+            pgid_confirmed: false,
+            ref reason,
+        } if reason.contains("timed out")
+    ));
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "exec-status pipe wait must stay bounded"
     );
 }

@@ -190,13 +190,42 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
 
         // Step 3: Spawn replacement child using pinned absolute executable.
-        let process = match self.runtime.spawn_child(
-            &self.config.resolved_command,
-            &resolved_args,
-            &self.config.cwd,
-            &resolved_env,
-        ) {
+        let process = match self
+            .runtime
+            .spawn_child(
+                &self.config.resolved_command,
+                &resolved_args,
+                &self.config.cwd,
+                &resolved_env,
+                self.config.shutdown_timeout,
+            )
+            .await
+        {
             Ok(p) => p,
+            Err(crate::error::RevolverError::TeardownUnconfirmed {
+                pgid,
+                source_kind,
+                reason,
+            }) => {
+                let rec = UnconfirmedRecord {
+                    pgid,
+                    source_kind,
+                    reason,
+                };
+                self.child_unconfirmed = Some(rec.clone());
+                self.tool_inventory_epoch =
+                    self.tool_inventory_epoch.wrapping_add(1);
+                self.reservation = ToolReservation::Unverified;
+                self.restart_in_progress = false;
+                let resp = self.unconfirmed_refusal_response(
+                    id,
+                    "spawn",
+                    &rec,
+                    Some(&build_outcome),
+                );
+                let _ = self.send_upstream(&resp).await;
+                return;
+            },
             Err(err) => {
                 self.tool_inventory_epoch =
                     self.tool_inventory_epoch.wrapping_add(1);

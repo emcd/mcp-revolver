@@ -4,41 +4,575 @@
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use tokio::io::AsyncReadExt;
+
+pub(super) use super::unix_ops::{
+    poll_exit_nonreaping, probe_group_at_reap_boundary, signal_group, try_reap,
+};
+use super::unix_ops::{report_exec_stage_errno_and_exit, write_all_intr};
+pub(super) use super::unix_pipes::StdioPlan;
+use super::unix_pipes::{
+    ChildPipeSet, create_cloexec_pipe, set_fd_nonblocking,
+};
 use crate::error::{Result, RevolverError};
 use crate::process::{
-    GroupProbeOutcome, GroupSignal, PollExitOutcome, ReapOutcome,
+    GroupSignal, ManagedGroupHandle, PollExitOutcome, ReapOutcome,
+    SystemProcessOps, TeardownOutcome,
 };
 
-pub(super) enum StdioPlan {
-    /// Separate pipes for `stdin`, `stdout`, and `stderr`.
-    ChildPipes,
-    /// `/dev/null` for `stdin` and one merged pipe for `stdout` + `stderr`.
-    NullStdinMergedOutput,
+const TAG_PGID_READY: u8 = 0xAA;
+const STAGE_SETPGID: u8 = 1;
+const STAGE_STDIO: u8 = 2;
+const STAGE_CHDIR: u8 = 3;
+const STAGE_EXECVE: u8 = 4;
+const ERROR_FRAME_LEN: usize = 5;
+const MAX_EXEC_STATUS_LEN: usize = 6;
+
+/// Validates a queried `SIGCHLD` disposition (`sa_sigaction` and `sa_flags`)
+/// for compatibility with exclusive non-reaping process-group ownership.
+///
+/// Requires `SIG_DFL` without `SA_NOCLDWAIT`. Rejects `SIG_IGN` and
+/// `SA_NOCLDWAIT` (kernel auto-reaping) as well as any custom `SIGCHLD`
+/// handler (which could reap managed leaders concurrently between
+/// `waitid(WNOWAIT)` observation and signalling).
+///
+/// # Errors
+///
+/// Returns [`RevolverError::ProcessSpawn`] when `SIGCHLD` is not configured as
+/// `SIG_DFL` without `SA_NOCLDWAIT`.
+pub fn validate_sigchld_disposition(
+    handler: usize,
+    flags: libc::c_int,
+) -> Result<()> {
+    if handler == libc::SIG_IGN {
+        return Err(RevolverError::ProcessSpawn(
+            "unsupported SIGCHLD disposition (SIG_IGN causes kernel \
+             auto-reaping and invalidates process-group ownership); restore \
+             SIG_DFL before spawning"
+                .to_string(),
+        ));
+    }
+    if (flags & libc::SA_NOCLDWAIT) != 0 {
+        return Err(RevolverError::ProcessSpawn(
+            "unsupported SIGCHLD disposition (SA_NOCLDWAIT causes kernel \
+             auto-reaping and invalidates process-group ownership); clear \
+             SA_NOCLDWAIT before spawning"
+                .to_string(),
+        ));
+    }
+    if handler != libc::SIG_DFL {
+        return Err(RevolverError::ProcessSpawn(
+            "unsupported SIGCHLD disposition (custom signal handler \
+             installed; only SIG_DFL without SA_NOCLDWAIT is supported for \
+             exclusive process-group ownership); restore SIG_DFL before \
+             spawning"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Queries the current process's `SIGCHLD` disposition without mutating global
+/// signal state, refusing to spawn unless `SIGCHLD` is `SIG_DFL` without
+/// `SA_NOCLDWAIT`.
+///
+/// Preflight validation checks a point-in-time snapshot; embedding hosts must
+/// preserve `SIG_DFL` without `SA_NOCLDWAIT` and run no competing child waiter
+/// (such as `waitpid(-1)` or a custom `SIGCHLD` reaper) for the entire
+/// lifetime of all managed children.
+///
+/// # Errors
+///
+/// Returns [`RevolverError::ProcessSpawn`] if `sigaction` fails or `SIGCHLD`
+/// is not `SIG_DFL` without `SA_NOCLDWAIT`.
+pub fn validate_sigchld_reaping_policy() -> Result<()> {
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    let rc =
+        unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) };
+    if rc != 0 {
+        return Err(RevolverError::ProcessSpawn(format!(
+            "sigaction(SIGCHLD) query failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    validate_sigchld_disposition(old.sa_sigaction, old.sa_flags)
+}
+
+/// Explicitly installs default `SIGCHLD` disposition (`SIG_DFL`, flags `0`)
+/// for the standalone `mcp-revolver` binary entrypoint, clearing any inherited
+/// `SIG_IGN` or `SA_NOCLDWAIT` before spawning managed children.
+///
+/// Library hosts should NOT call this silently unless they own process-global
+/// signal policy.
+///
+/// # Errors
+///
+/// Returns [`RevolverError::ProcessSpawn`] if `sigaction(SIGCHLD, SIG_DFL)`
+/// fails.
+pub fn install_default_sigchld_for_binary() -> Result<()> {
+    let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+    act.sa_sigaction = libc::SIG_DFL;
+    act.sa_flags = 0;
+    unsafe {
+        libc::sigemptyset(&mut act.sa_mask);
+    }
+    let rc =
+        unsafe { libc::sigaction(libc::SIGCHLD, &act, std::ptr::null_mut()) };
+    if rc != 0 {
+        return Err(RevolverError::ProcessSpawn(format!(
+            "sigaction(SIGCHLD, SIG_DFL) failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+/// Child-side setup stage that reported an `errno` across the exec-status pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecStage {
+    /// `setpgid(0, 0)` failed prior to stdio wiring or `execve`.
+    Setpgid,
+    /// `dup2` stdio wiring failed after `setpgid(0, 0)`.
+    Stdio,
+    /// `chdir` failed after `setpgid(0, 0)`.
+    Chdir,
+    /// `execve` failed after `setpgid(0, 0)`.
+    Execve,
+}
+
+impl ExecStage {
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            STAGE_SETPGID => Some(Self::Setpgid),
+            STAGE_STDIO => Some(Self::Stdio),
+            STAGE_CHDIR => Some(Self::Chdir),
+            STAGE_EXECVE => Some(Self::Execve),
+            _ => None,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Setpgid => "setpgid",
+            Self::Stdio => "stdio setup",
+            Self::Chdir => "chdir",
+            Self::Execve => "execve",
+        }
+    }
+}
+
+/// Classification of the bounded exec-status pipe read after `fork()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecPipeOutcome {
+    /// Child affirmatively wrote the post-`setpgid` readiness sentinel and
+    /// closed the `O_CLOEXEC` status pipe with no reported setup or `execve`
+    /// error.
+    ///
+    /// This establishes exclusive process-group ownership (`pgid == pid`) and
+    /// absence of reported launch errors; it does not prove application
+    /// readiness or rule out a pre-`execve` death after the sentinel (which is
+    /// safely observed and reaped via the promoted [`ManagedGroupHandle`]).
+    GroupEstablishedNoExecError,
+    /// Child wrote a complete `(stage, errno)` error frame and exited.
+    ChildError {
+        /// Setup stage where the child failed.
+        stage: ExecStage,
+        /// Raw OS `errno` captured in the child.
+        errno: i32,
+        /// `true` if the child had affirmatively established `setpgid(0, 0)`
+        /// prior to failing.
+        pgid_confirmed: bool,
+    },
+    /// Status pipe closed with 0 bytes (bare EOF without affirmative proof),
+    /// returned a short/invalid frame, encountered an I/O error, or timed out.
+    /// Never treated as launch success.
+    Ambiguous {
+        /// `true` only if the affirmative post-`setpgid` sentinel byte was
+        /// observed before the pipe became ambiguous.
+        pgid_confirmed: bool,
+        /// Human-readable diagnostic explanation.
+        reason: String,
+    },
+}
+
+/// Extends [`crate::process::ProcessOps`] with direct-PID signalling used only
+/// for an unpromoted forked leader whose process group has not been
+/// established.
+pub trait LaunchOps: crate::process::ProcessOps {
+    /// Sends `SIGKILL` to a single direct leader PID (never `-pgid`).
+    fn kill_pid_direct(&self, pid: i32);
+}
+
+impl LaunchOps for SystemProcessOps {
+    fn kill_pid_direct(&self, pid: i32) {
+        if pid <= 0 {
+            return;
+        }
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
+    }
 }
 
 pub(super) struct SpawnedUnixProcess {
-    pub pid: i32,
+    pub handle: ManagedGroupHandle<SystemProcessOps>,
     pub stdin: Option<OwnedFd>,
     pub stdout: Option<OwnedFd>,
     pub stderr: Option<OwnedFd>,
 }
 
-/// Spawns `executable` directly via `fork` + `setpgid(0, 0)` + `chdir` +
-/// `execve(2)` with zero heap allocations after `fork`.
+/// Immediate owner for a forked leader before group creation and `execve` are
+/// confirmed. Never sends `-pgid` group signals unless `group_established` is
+/// explicitly true.
+struct UnpromotedLeaderGuard<O: LaunchOps = SystemProcessOps> {
+    pid: i32,
+    group_established: bool,
+    retired: bool,
+    reaped: bool,
+    ops: Arc<O>,
+}
+
+impl<O: LaunchOps> UnpromotedLeaderGuard<O> {
+    fn new(pid: i32, group_established: bool, ops: Arc<O>) -> Self {
+        Self {
+            pid,
+            group_established,
+            retired: false,
+            reaped: false,
+            ops,
+        }
+    }
+
+    fn promote_to_group_handle(
+        mut self,
+        source_kind: &'static str,
+    ) -> ManagedGroupHandle<O> {
+        self.reaped = true;
+        ManagedGroupHandle::new(
+            self.pid,
+            self.pid,
+            source_kind,
+            self.ops.clone(),
+        )
+    }
+
+    fn kill_leader_pid_once(&mut self) {
+        if self.retired || self.reaped {
+            return;
+        }
+        // Verify the unreaped leader is still alive and anchored before
+        // sending a direct-PID signal; LostProof (ECHILD) or an already-exited
+        // zombie emits zero signals.
+        let poll = self.ops.poll_exit_nonreaping(self.pid);
+        self.retired = true;
+        if matches!(poll, PollExitOutcome::Running) {
+            self.ops.kill_pid_direct(self.pid);
+        }
+    }
+}
+
+impl<O: LaunchOps> Drop for UnpromotedLeaderGuard<O> {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if !self.retired {
+            let poll = self.ops.poll_exit_nonreaping(self.pid);
+            self.retired = true;
+            match poll {
+                PollExitOutcome::LostProof(_) => {},
+                PollExitOutcome::Running => {
+                    if self.group_established {
+                        let _ =
+                            self.ops.signal_group(self.pid, GroupSignal::Kill);
+                    } else {
+                        self.ops.kill_pid_direct(self.pid);
+                    }
+                },
+                PollExitOutcome::Exited(_) => {
+                    if self.group_established {
+                        let _ =
+                            self.ops.signal_group(self.pid, GroupSignal::Kill);
+                    }
+                },
+            }
+        }
+        if matches!(self.ops.try_reap(self.pid), ReapOutcome::Reaped(_)) {
+            self.reaped = true;
+        }
+    }
+}
+
+/// Reads the non-blocking exec-status pipe `err_r` asynchronously under
+/// `timeout`, requiring affirmative post-`setpgid` proof (`0xAA` followed by
+/// clean EOF) for [`ExecPipeOutcome::GroupEstablishedNoExecError`]. Bare
+/// 0-byte EOF, short frames, invalid stages, read errors, and timeouts
+/// classify as [`ExecPipeOutcome::Ambiguous`].
+pub async fn read_exec_status_bounded(
+    err_r: OwnedFd,
+    timeout: Duration,
+) -> ExecPipeOutcome {
+    let mut reader =
+        match tokio::net::unix::pipe::Receiver::from_owned_fd(err_r) {
+            Ok(rx) => rx,
+            Err(err) => {
+                return ExecPipeOutcome::Ambiguous {
+                    pgid_confirmed: false,
+                    reason: format!(
+                        "failed registering exec-status pipe: {err}"
+                    ),
+                };
+            },
+        };
+    let mut buf = [0u8; MAX_EXEC_STATUS_LEN];
+    let mut total = 0usize;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return ExecPipeOutcome::Ambiguous {
+                pgid_confirmed: total >= 1 && buf[0] == TAG_PGID_READY,
+                reason: format!(
+                    "timed out after {} ms waiting for exec-status pipe",
+                    timeout.as_millis()
+                ),
+            };
+        }
+        let remaining = deadline - now;
+        match tokio::time::timeout(remaining, reader.read(&mut buf[total..]))
+            .await
+        {
+            Err(_) => {
+                return ExecPipeOutcome::Ambiguous {
+                    pgid_confirmed: total >= 1 && buf[0] == TAG_PGID_READY,
+                    reason: format!(
+                        "timed out after {} ms waiting for exec-status pipe",
+                        timeout.as_millis()
+                    ),
+                };
+            },
+            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                continue;
+            },
+            Ok(Err(err)) => {
+                return ExecPipeOutcome::Ambiguous {
+                    pgid_confirmed: total >= 1 && buf[0] == TAG_PGID_READY,
+                    reason: format!("exec-status pipe read error: {err}"),
+                };
+            },
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                total += n;
+                if total == MAX_EXEC_STATUS_LEN {
+                    break;
+                }
+            },
+        }
+    }
+
+    classify_exec_status_bytes(&buf[..total])
+}
+
+fn classify_exec_status_bytes(bytes: &[u8]) -> ExecPipeOutcome {
+    if bytes.is_empty() {
+        return ExecPipeOutcome::Ambiguous {
+            pgid_confirmed: false,
+            reason:
+                "exec-status pipe closed with 0 bytes without affirmative \
+                     process-group confirmation"
+                    .to_string(),
+        };
+    }
+    if bytes == [TAG_PGID_READY] {
+        return ExecPipeOutcome::GroupEstablishedNoExecError;
+    }
+    if bytes.len() == ERROR_FRAME_LEN && bytes[0] == STAGE_SETPGID {
+        let errno =
+            i32::from_ne_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        return ExecPipeOutcome::ChildError {
+            stage: ExecStage::Setpgid,
+            errno,
+            pgid_confirmed: false,
+        };
+    }
+    if bytes.len() == MAX_EXEC_STATUS_LEN && bytes[0] == TAG_PGID_READY {
+        let Some(stage) = ExecStage::from_byte(bytes[1]) else {
+            return ExecPipeOutcome::Ambiguous {
+                pgid_confirmed: true,
+                reason: format!("invalid exec-status stage byte {}", bytes[1]),
+            };
+        };
+        let errno =
+            i32::from_ne_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        return ExecPipeOutcome::ChildError {
+            stage,
+            errno,
+            pgid_confirmed: true,
+        };
+    }
+    ExecPipeOutcome::Ambiguous {
+        pgid_confirmed: bytes[0] == TAG_PGID_READY,
+        reason: format!(
+            "incomplete or malformed exec-status frame ({} bytes)",
+            bytes.len()
+        ),
+    }
+}
+
+async fn reap_leader_bounded<O: LaunchOps>(
+    leader: &mut UnpromotedLeaderGuard<O>,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let poll_interval = Duration::from_millis(5);
+    loop {
+        match leader.ops.try_reap(leader.pid) {
+            ReapOutcome::Reaped(_) => {
+                leader.reaped = true;
+                return Ok(());
+            },
+            ReapOutcome::LostProof(errno) => {
+                leader.retired = true;
+                return Err(format!(
+                    "failed reaping leader pid {} (errno {errno})",
+                    leader.pid
+                ));
+            },
+            ReapOutcome::StillRunning => {},
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            leader.retired = true;
+            return Err(format!(
+                "leader pid {} reap timed out after {} ms",
+                leader.pid,
+                timeout.as_millis()
+            ));
+        }
+        tokio::time::sleep(poll_interval.min(deadline - now)).await;
+    }
+}
+
+/// Resolves the post-`fork` promotion and conservative cleanup decision from
+/// `parent_setpgid_ok` and `pipe_outcome`.
 ///
-/// Because `execve(2)` is invoked directly on the pinned path, the OS never
-/// searches `PATH` and never falls back to `/bin/sh` on `ENOEXEC`.
-pub(super) fn spawn_execve_group(
+/// Only [`ExecPipeOutcome::GroupEstablishedNoExecError`] promotes to a
+/// [`ManagedGroupHandle`]. Missing proof (such as bare 0-byte EOF when
+/// `parent_setpgid_ok` is `false`) never grants `-pgid` group-signal
+/// authority: it kills only the direct leader PID (after confirming unreaped
+/// ownership) and performs a bounded reap, propagating
+/// [`RevolverError::TeardownUnconfirmed`] if reaping cannot be confirmed.
+///
+/// # Errors
+///
+/// Returns [`RevolverError::ProcessSpawn`] if launch failed with confirmed
+/// cleanup, or [`RevolverError::TeardownUnconfirmed`] if cleanup could not be
+/// confirmed within `teardown_timeout`.
+pub async fn resolve_launch_outcome<O: LaunchOps>(
+    pid: i32,
+    parent_setpgid_ok: bool,
+    pipe_outcome: ExecPipeOutcome,
+    executable_label: &str,
+    source_kind: &'static str,
+    teardown_timeout: Duration,
+    ops: Arc<O>,
+) -> Result<ManagedGroupHandle<O>> {
+    let leader = UnpromotedLeaderGuard::new(pid, parent_setpgid_ok, ops);
+    resolve_guarded_launch_outcome(
+        leader,
+        pipe_outcome,
+        executable_label,
+        source_kind,
+        teardown_timeout,
+    )
+    .await
+}
+
+async fn resolve_guarded_launch_outcome<O: LaunchOps>(
+    mut leader: UnpromotedLeaderGuard<O>,
+    pipe_outcome: ExecPipeOutcome,
+    executable_label: &str,
+    source_kind: &'static str,
+    teardown_timeout: Duration,
+) -> Result<ManagedGroupHandle<O>> {
+    let pid = leader.pid;
+    match pipe_outcome {
+        ExecPipeOutcome::GroupEstablishedNoExecError => {
+            Ok(leader.promote_to_group_handle(source_kind))
+        },
+        ExecPipeOutcome::ChildError {
+            stage,
+            errno,
+            pgid_confirmed,
+        } => {
+            leader.group_established = pgid_confirmed;
+            let os_err = io::Error::from_raw_os_error(errno);
+            let msg = format!(
+                "{} '{executable_label}' failed: {os_err} (errno {errno})",
+                stage.label()
+            );
+            match reap_leader_bounded(&mut leader, teardown_timeout).await {
+                Ok(()) => Err(RevolverError::ProcessSpawn(msg)),
+                Err(reap_err) => Err(RevolverError::TeardownUnconfirmed {
+                    pgid: pid,
+                    source_kind,
+                    reason: format!("{msg}; {reap_err}"),
+                }),
+            }
+        },
+        ExecPipeOutcome::Ambiguous {
+            pgid_confirmed,
+            reason,
+        } => {
+            if leader.group_established || pgid_confirmed {
+                let mut handle = leader.promote_to_group_handle(source_kind);
+                match handle.teardown(teardown_timeout).await {
+                    TeardownOutcome::Confirmed { .. } => {
+                        Err(RevolverError::ProcessSpawn(reason))
+                    },
+                    TeardownOutcome::Unconfirmed {
+                        pgid,
+                        reason: td_reason,
+                    } => Err(RevolverError::TeardownUnconfirmed {
+                        pgid,
+                        source_kind,
+                        reason: format!(
+                            "{reason}; cleanup unconfirmed: {td_reason}"
+                        ),
+                    }),
+                }
+            } else {
+                leader.kill_leader_pid_once();
+                match reap_leader_bounded(&mut leader, teardown_timeout).await
+                {
+                    Ok(()) => Err(RevolverError::ProcessSpawn(reason)),
+                    Err(reap_err) => Err(RevolverError::TeardownUnconfirmed {
+                        pgid: pid,
+                        source_kind,
+                        reason: format!("{reason}; {reap_err}"),
+                    }),
+                }
+            }
+        },
+    }
+}
+
+fn fork_leader_raw(
     executable: &Path,
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
     stdio_plan: StdioPlan,
-) -> Result<SpawnedUnixProcess> {
+) -> Result<(UnpromotedLeaderGuard, OwnedFd, ChildPipeSet)> {
+    validate_sigchld_reaping_policy()?;
+
     let c_path = path_to_cstring(executable, "executable path")?;
     let c_cwd = path_to_cstring(cwd, "working directory")?;
 
@@ -71,21 +605,36 @@ pub(super) fn spawn_execve_group(
         c_envs.iter().map(|s| s.as_ptr()).collect();
     envp_ptrs.push(std::ptr::null());
 
+    // On Unix platforms without atomic pipe2(O_CLOEXEC) (such as macOS),
+    // serialize pipe creation + FD_CLOEXEC setup with fork() across
+    // library-initiated launches so no concurrent crate spawn can inherit an
+    // uncloexec'd descriptor. The lock is released immediately in the parent
+    // after fork() and never touched in the child (which diverges via
+    // execve/_exit).
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    let _fork_fd_guard = {
+        static FORK_FD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        FORK_FD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+
     let (err_r, err_w) = create_cloexec_pipe()?;
-    let mut child_fds =
-        ChildPipeSet::prepare(stdio_plan).inspect_err(|_| {
-            close_fd(err_r);
-            close_fd(err_w);
-        })?;
+    set_fd_nonblocking(err_r.as_raw_fd())?;
+    let mut child_fds = ChildPipeSet::prepare(stdio_plan)?;
+    let err_w_raw = err_w.as_raw_fd();
 
     // SAFETY: All strings, pointer arrays, and file descriptors are prepared
     // before `fork()`. Only async-signal-safe POSIX syscalls run in the child.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let os_err = io::Error::last_os_error();
-        close_fd(err_r);
-        close_fd(err_w);
-        child_fds.close_all();
         return Err(RevolverError::ProcessSpawn(format!(
             "fork failed: {os_err}"
         )));
@@ -93,216 +642,91 @@ pub(super) fn spawn_execve_group(
 
     if pid == 0 {
         // Child branch: async-signal-safe syscalls only.
+        // Never proceed to execve unless setpgid(0, 0) succeeds and the
+        // affirmative readiness sentinel is written to the status pipe.
         unsafe {
-            let _ = libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) != 0 {
+                report_exec_stage_errno_and_exit(err_w_raw, STAGE_SETPGID);
+            }
+            if !write_all_intr(err_w_raw, &[TAG_PGID_READY]) {
+                libc::_exit(127);
+            }
             if child_fds.wire_child_stdio().is_err() {
-                report_exec_errno_and_exit(err_w);
+                report_exec_stage_errno_and_exit(err_w_raw, STAGE_STDIO);
             }
             if libc::chdir(c_cwd.as_ptr()) != 0 {
-                report_exec_errno_and_exit(err_w);
+                report_exec_stage_errno_and_exit(err_w_raw, STAGE_CHDIR);
             }
             libc::execve(
                 c_path.as_ptr(),
                 argv_ptrs.as_ptr(),
                 envp_ptrs.as_ptr(),
             );
-            report_exec_errno_and_exit(err_w);
+            report_exec_stage_errno_and_exit(err_w_raw, STAGE_EXECVE);
         }
     }
 
-    // Parent branch: setpgid race-avoidance, close child ends, read exec pipe.
-    unsafe {
-        let _ = libc::setpgid(pid, pid);
-    }
-    close_fd(err_w);
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    drop(_fork_fd_guard);
+
+    // Parent branch: establish leader ownership immediately BEFORE any wait
+    // or group-signal authority grant; RAII drops close child pipe ends.
+    drop(err_w);
     child_fds.close_child_ends();
-
-    let mut errno_buf = [0u8; 4];
-    let mut read_total = 0usize;
-    while read_total < errno_buf.len() {
-        let n = unsafe {
-            libc::read(
-                err_r,
-                errno_buf[read_total..].as_mut_ptr().cast(),
-                errno_buf.len() - read_total,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if n == 0 {
-            break;
-        }
-        read_total += n as usize;
-    }
-    close_fd(err_r);
-
-    if read_total == 4 {
-        let child_errno = i32::from_ne_bytes(errno_buf);
-        child_fds.close_parent_ends();
-        // Reap the failed fork child immediately so it cannot leak a zombie.
-        let mut status: libc::c_int = 0;
-        unsafe {
-            let _ = libc::waitpid(pid, &mut status, 0);
-        }
-        let os_err = io::Error::from_raw_os_error(child_errno);
-        return Err(RevolverError::ProcessSpawn(format!(
-            "execve '{}' failed: {os_err} (errno {child_errno})",
-            executable.display()
-        )));
-    }
-
-    let (stdin, stdout, stderr) = child_fds.into_parent_fds()?;
-    Ok(SpawnedUnixProcess {
+    let parent_setpgid_ok = unsafe { libc::setpgid(pid, pid) } == 0;
+    let leader = UnpromotedLeaderGuard::new(
         pid,
+        parent_setpgid_ok,
+        SystemProcessOps::system(),
+    );
+    Ok((leader, err_r, child_fds))
+}
+
+/// Spawns `executable` directly via `fork` + `setpgid(0, 0)` + `chdir` +
+/// `execve(2)` with zero heap allocations after `fork`.
+///
+/// Leader ownership is established immediately upon `fork`, the exec-status
+/// pipe and error-path reaps are strictly bounded under `teardown_timeout`,
+/// and `-pgid` group-signal authority is granted only once process-group
+/// creation is affirmatively established.
+pub(super) async fn spawn_execve_group(
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    stdio_plan: StdioPlan,
+    source_kind: &'static str,
+    teardown_timeout: Duration,
+) -> Result<SpawnedUnixProcess> {
+    let (leader, err_r_owned, mut child_fds) =
+        fork_leader_raw(executable, args, cwd, env, stdio_plan)?;
+    let pipe_outcome =
+        read_exec_status_bounded(err_r_owned, teardown_timeout).await;
+    if !matches!(pipe_outcome, ExecPipeOutcome::GroupEstablishedNoExecError) {
+        child_fds.close_parent_ends();
+    }
+    let exec_label = executable.display().to_string();
+    let handle = resolve_guarded_launch_outcome(
+        leader,
+        pipe_outcome,
+        &exec_label,
+        source_kind,
+        teardown_timeout,
+    )
+    .await?;
+    let (stdin, stdout, stderr) = child_fds.into_parent_fds();
+    Ok(SpawnedUnixProcess {
+        handle,
         stdin,
         stdout,
         stderr,
     })
-}
-
-pub(super) fn poll_exit_nonreaping(pid: i32) -> PollExitOutcome {
-    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut siginfo,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc != 0 {
-        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if errno == libc::EINTR {
-            return PollExitOutcome::Running;
-        }
-        return PollExitOutcome::LostProof(errno);
-    }
-    let observed_pid = siginfo_pid(&siginfo);
-    if observed_pid == 0 {
-        PollExitOutcome::Running
-    } else {
-        let status = siginfo_status(&siginfo);
-        PollExitOutcome::Exited(status)
-    }
-}
-
-pub(super) fn signal_group(
-    pgid: i32,
-    sig: GroupSignal,
-) -> std::result::Result<(), i32> {
-    let signum = match sig {
-        GroupSignal::Term => libc::SIGTERM,
-        GroupSignal::Kill => libc::SIGKILL,
-    };
-    let rc = unsafe { libc::kill(-pgid, signum) };
-    if rc == 0 {
-        return Ok(());
-    }
-    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    if errno == libc::ESRCH {
-        Ok(())
-    } else {
-        Err(errno)
-    }
-}
-
-pub(super) fn try_reap(pid: i32) -> ReapOutcome {
-    let mut status: libc::c_int = 0;
-    let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    if rc == 0 {
-        return ReapOutcome::StillRunning;
-    }
-    if rc < 0 {
-        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if errno == libc::EINTR {
-            return ReapOutcome::StillRunning;
-        }
-        return ReapOutcome::LostProof(errno);
-    }
-    ReapOutcome::Reaped(normalize_wait_status(status))
-}
-
-pub(super) fn probe_group_at_reap_boundary(pgid: i32) -> GroupProbeOutcome {
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    if rc == 0 {
-        return GroupProbeOutcome::Present;
-    }
-    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    if errno == libc::ESRCH {
-        GroupProbeOutcome::Absent
-    } else {
-        GroupProbeOutcome::Uncertain(errno)
-    }
-}
-
-fn normalize_wait_status(status: libc::c_int) -> i32 {
-    if libc::WIFEXITED(status) {
-        libc::WEXITSTATUS(status)
-    } else if libc::WIFSIGNALED(status) {
-        128 + libc::WTERMSIG(status)
-    } else {
-        1
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn siginfo_pid(info: &libc::siginfo_t) -> libc::pid_t {
-    unsafe { info.si_pid() }
-}
-
-#[cfg(target_os = "linux")]
-fn siginfo_status(info: &libc::siginfo_t) -> i32 {
-    let raw = unsafe { info.si_status() };
-    if info.si_code == libc::CLD_KILLED || info.si_code == libc::CLD_DUMPED {
-        128 + raw
-    } else {
-        raw
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn siginfo_pid(info: &libc::siginfo_t) -> libc::pid_t {
-    info.si_pid
-}
-
-#[cfg(not(target_os = "linux"))]
-fn siginfo_status(info: &libc::siginfo_t) -> i32 {
-    if info.si_code == libc::CLD_KILLED || info.si_code == libc::CLD_DUMPED {
-        128 + info.si_status
-    } else {
-        info.si_status
-    }
-}
-
-unsafe fn report_exec_errno_and_exit(err_w: RawFd) -> ! {
-    let errno = current_errno();
-    let bytes = errno.to_ne_bytes();
-    unsafe {
-        let _ = libc::write(err_w, bytes.as_ptr().cast(), bytes.len());
-        libc::_exit(127);
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn current_errno() -> i32 {
-    unsafe { *libc::__errno_location() }
-}
-
-#[cfg(target_os = "macos")]
-fn current_errno() -> i32 {
-    unsafe { *libc::__error() }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn current_errno() -> i32 {
-    io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
 }
 
 fn path_to_cstring(path: &Path, label: &str) -> Result<CString> {
@@ -312,199 +736,4 @@ fn path_to_cstring(path: &Path, label: &str) -> Result<CString> {
             path.display()
         ))
     })
-}
-
-fn create_cloexec_pipe() -> Result<(RawFd, RawFd)> {
-    let mut fds = [0 as RawFd; 2];
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(RevolverError::ProcessSpawn(format!(
-            "pipe failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    for fd in fds {
-        if set_cloexec(fd).is_err() {
-            close_fd(fds[0]);
-            close_fd(fds[1]);
-            return Err(RevolverError::ProcessSpawn(
-                "fcntl(FD_CLOEXEC) failed".to_string(),
-            ));
-        }
-    }
-    Ok((fds[0], fds[1]))
-}
-
-fn set_cloexec(fd: RawFd) -> std::result::Result<(), ()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(());
-    }
-    let rc =
-        unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-    if rc < 0 { Err(()) } else { Ok(()) }
-}
-
-fn close_fd(fd: RawFd) {
-    if fd >= 0 {
-        unsafe {
-            let _ = libc::close(fd);
-        }
-    }
-}
-
-struct ChildPipeSet {
-    stdin_r: RawFd,
-    stdin_w: Option<RawFd>,
-    stdout_r: Option<RawFd>,
-    stdout_w: RawFd,
-    stderr_r: Option<RawFd>,
-    stderr_w: RawFd,
-    merged_stderr: bool,
-}
-
-impl ChildPipeSet {
-    fn prepare(plan: StdioPlan) -> Result<Self> {
-        match plan {
-            StdioPlan::ChildPipes => {
-                let (stdin_r, stdin_w) = create_cloexec_pipe()?;
-                let (stdout_r, stdout_w) = match create_cloexec_pipe() {
-                    Ok(p) => p,
-                    Err(err) => {
-                        close_fd(stdin_r);
-                        close_fd(stdin_w);
-                        return Err(err);
-                    },
-                };
-                let (stderr_r, stderr_w) = match create_cloexec_pipe() {
-                    Ok(p) => p,
-                    Err(err) => {
-                        close_fd(stdin_r);
-                        close_fd(stdin_w);
-                        close_fd(stdout_r);
-                        close_fd(stdout_w);
-                        return Err(err);
-                    },
-                };
-                Ok(Self {
-                    stdin_r,
-                    stdin_w: Some(stdin_w),
-                    stdout_r: Some(stdout_r),
-                    stdout_w,
-                    stderr_r: Some(stderr_r),
-                    stderr_w,
-                    merged_stderr: false,
-                })
-            },
-            StdioPlan::NullStdinMergedOutput => {
-                let dev_null = c"/dev/null";
-                let stdin_r = unsafe {
-                    libc::open(
-                        dev_null.as_ptr(),
-                        libc::O_RDONLY | libc::O_CLOEXEC,
-                    )
-                };
-                if stdin_r < 0 {
-                    return Err(RevolverError::ProcessSpawn(format!(
-                        "open /dev/null failed: {}",
-                        io::Error::last_os_error()
-                    )));
-                }
-                let (stdout_r, stdout_w) = match create_cloexec_pipe() {
-                    Ok(p) => p,
-                    Err(err) => {
-                        close_fd(stdin_r);
-                        return Err(err);
-                    },
-                };
-                Ok(Self {
-                    stdin_r,
-                    stdin_w: None,
-                    stdout_r: Some(stdout_r),
-                    stdout_w,
-                    stderr_r: None,
-                    stderr_w: stdout_w,
-                    merged_stderr: true,
-                })
-            },
-        }
-    }
-
-    unsafe fn wire_child_stdio(&self) -> std::result::Result<(), ()> {
-        unsafe {
-            if libc::dup2(self.stdin_r, libc::STDIN_FILENO) < 0 {
-                return Err(());
-            }
-            if libc::dup2(self.stdout_w, libc::STDOUT_FILENO) < 0 {
-                return Err(());
-            }
-            if libc::dup2(self.stderr_w, libc::STDERR_FILENO) < 0 {
-                return Err(());
-            }
-        }
-        Ok(())
-    }
-
-    fn close_child_ends(&self) {
-        close_fd(self.stdin_r);
-        close_fd(self.stdout_w);
-        if !self.merged_stderr {
-            close_fd(self.stderr_w);
-        }
-    }
-
-    fn close_parent_ends(&mut self) {
-        if let Some(fd) = self.stdin_w.take() {
-            close_fd(fd);
-        }
-        if let Some(fd) = self.stdout_r.take() {
-            close_fd(fd);
-        }
-        if let Some(fd) = self.stderr_r.take() {
-            close_fd(fd);
-        }
-    }
-
-    fn close_all(&mut self) {
-        self.close_child_ends();
-        self.close_parent_ends();
-    }
-
-    fn into_parent_fds(
-        mut self,
-    ) -> Result<(Option<OwnedFd>, Option<OwnedFd>, Option<OwnedFd>)> {
-        let stdin = match self.stdin_w.take() {
-            Some(fd) => Some(into_nonblocking_owned_fd(fd)?),
-            None => None,
-        };
-        let stdout = match self.stdout_r.take() {
-            Some(fd) => Some(into_nonblocking_owned_fd(fd)?),
-            None => None,
-        };
-        let stderr = match self.stderr_r.take() {
-            Some(fd) => Some(into_nonblocking_owned_fd(fd)?),
-            None => None,
-        };
-        Ok((stdin, stdout, stderr))
-    }
-}
-
-fn into_nonblocking_owned_fd(fd: RawFd) -> Result<OwnedFd> {
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(RevolverError::ProcessSpawn(format!(
-            "fcntl(F_GETFL) failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    let rc =
-        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    if rc < 0 {
-        return Err(RevolverError::ProcessSpawn(format!(
-            "fcntl(F_SETFL, O_NONBLOCK) failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    Ok(owned)
 }

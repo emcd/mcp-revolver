@@ -635,7 +635,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 "legacy child exited on server/discover; transparently \
                  respawning clean child and replying -32601"
             );
-            self.spawn_initial_child();
+            self.spawn_initial_child().await;
             for id in discover_ids {
                 let resp = build_error_response(
                     id,

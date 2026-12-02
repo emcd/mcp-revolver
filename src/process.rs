@@ -1,19 +1,32 @@
 //! Identity-anchored child process spawning, non-reaping observation, and
 //! bounded process-group teardown.
 
+mod spawn;
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+mod unix_ops;
+#[cfg(unix)]
+mod unix_pipes;
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio::task::JoinHandle;
 use tracing::{debug, error};
 
-use crate::error::{Result, RevolverError};
+#[cfg(unix)]
+pub(crate) use self::spawn::spawn_build_shell;
+pub use self::spawn::{
+    ChildProcess, finalize_spawned_or_teardown, spawn_child_process,
+};
+#[cfg(unix)]
+pub use self::spawn::{RegisteredChildPipes, spawn_child_with_registrar};
+#[cfg(unix)]
+pub use self::unix::{
+    ExecPipeOutcome, ExecStage, LaunchOps, install_default_sigchld_for_binary,
+    read_exec_status_bounded, resolve_launch_outcome,
+    validate_sigchld_disposition, validate_sigchld_reaping_policy,
+};
 
 /// Process-group signal sent while a handle retains signal authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,18 +126,27 @@ pub enum TeardownOutcome {
     },
 }
 
-/// Exclusive owner of a process group leader separating signal authority from
-/// reap state.
+/// Exclusive owner of a process group leader separating signal authority,
+/// reap state, and sticky terminal teardown confirmation.
+///
+/// Production handles (`ManagedGroupHandle<SystemProcessOps>`) can only be
+/// created by the crate's internal launch path because [`SystemProcessOps`]
+/// cannot be constructed externally; callers may supply custom [`ProcessOps`]
+/// implementations strictly for deterministic testing.
 pub struct ManagedGroupHandle<O: ProcessOps = SystemProcessOps> {
     pid: i32,
     pgid: i32,
     source_kind: &'static str,
     state: OwnershipState,
+    terminal_outcome: Option<TeardownOutcome>,
     ops: Arc<O>,
 }
 
 impl<O: ProcessOps> ManagedGroupHandle<O> {
     /// Constructs a new active handle anchored on `pid` (`pgid == pid`).
+    ///
+    /// External callers can invoke this only with custom test [`ProcessOps`]
+    /// implementations, never with [`SystemProcessOps`].
     #[must_use]
     pub fn new(
         pid: i32,
@@ -137,12 +159,13 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             pgid,
             source_kind,
             state: OwnershipState::AnchoredActive,
+            terminal_outcome: None,
             ops,
         }
     }
 
     /// Constructs a handle starting in a specific ownership state (for
-    /// testing retired/reaped refusal invariants).
+    /// testing retired/reaped refusal invariants with custom [`ProcessOps`]).
     #[must_use]
     pub fn with_state(
         pid: i32,
@@ -156,6 +179,7 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             pgid,
             source_kind,
             state,
+            terminal_outcome: None,
             ops,
         }
     }
@@ -178,6 +202,13 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
         self.state
     }
 
+    /// Returns the sticky terminal teardown decision, if teardown has already
+    /// reached a terminal result.
+    #[must_use]
+    pub const fn terminal_outcome(&self) -> Option<&TeardownOutcome> {
+        self.terminal_outcome.as_ref()
+    }
+
     /// Performs a non-reaping exit poll while anchored.
     ///
     /// If ownership proof is lost (`ECHILD`), immediately revokes signal
@@ -196,10 +227,29 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
     /// Executes the single-budget, identity-anchored teardown sequence
     /// partitioned as 40% graceful / 40% `SIGTERM` / 20% reserved
     /// post-`SIGKILL` reap window.
+    ///
+    /// The first terminal decision (`Confirmed` or `Unconfirmed`) is sticky:
+    /// repeated calls return that exact decision without emitting any further
+    /// signals or probes.
     pub async fn teardown(&mut self, timeout: Duration) -> TeardownOutcome {
+        if let Some(outcome) = &self.terminal_outcome {
+            return outcome.clone();
+        }
+        let outcome = self.teardown_once(timeout).await;
+        self.terminal_outcome = Some(outcome.clone());
+        outcome
+    }
+
+    async fn teardown_once(&mut self, timeout: Duration) -> TeardownOutcome {
         match self.state {
             OwnershipState::Reaped => {
-                return TeardownOutcome::Confirmed { exit_code: None };
+                return TeardownOutcome::Unconfirmed {
+                    pgid: self.pgid,
+                    reason: format!(
+                        "{} handle already reaped without confirmed teardown",
+                        self.source_kind
+                    ),
+                };
             },
             OwnershipState::RetiredReapOnly => {
                 return TeardownOutcome::Unconfirmed {
@@ -418,8 +468,18 @@ impl<O: ProcessOps> Drop for ManagedGroupHandle<O> {
     fn drop(&mut self) {
         match self.state {
             OwnershipState::AnchoredActive => {
-                let _ = self.ops.signal_group(self.pgid, GroupSignal::Kill);
+                // Verify ownership proof via non-reaping wait before emitting
+                // any signal: if ECHILD / lost proof is observed, revoke
+                // signal authority immediately without signalling.
+                let still_anchored = !matches!(
+                    self.ops.poll_exit_nonreaping(self.pid),
+                    PollExitOutcome::LostProof(_)
+                );
                 self.state = OwnershipState::RetiredReapOnly;
+                if still_anchored {
+                    let _ =
+                        self.ops.signal_group(self.pgid, GroupSignal::Kill);
+                }
                 if matches!(
                     self.ops.try_reap(self.pid),
                     ReapOutcome::Reaped(_)
@@ -449,8 +509,18 @@ enum WaitNonReaping {
 }
 
 /// Real OS process-group operations implementation.
-#[derive(Debug, Default)]
-pub struct SystemProcessOps;
+///
+/// Unconstructible outside this crate so safe external callers cannot mint
+/// real OS signal authority from raw numeric PIDs.
+#[derive(Debug)]
+pub struct SystemProcessOps(());
+
+impl SystemProcessOps {
+    #[cfg(unix)]
+    pub(crate) fn system() -> Arc<Self> {
+        Arc::new(Self(()))
+    }
+}
 
 impl ProcessOps for SystemProcessOps {
     fn poll_exit_nonreaping(&self, pid: i32) -> PollExitOutcome {
@@ -504,184 +574,4 @@ impl ProcessOps for SystemProcessOps {
             GroupProbeOutcome::Absent
         }
     }
-}
-
-/// Running child MCP server handle with piped `stdin`/`stdout` and forwarded
-/// `stderr`.
-#[cfg(unix)]
-pub struct ChildProcess {
-    /// Exclusive process-group ownership handle.
-    pub handle: ManagedGroupHandle<SystemProcessOps>,
-    /// Async non-blocking writer connected to child `stdin`.
-    pub stdin: Option<tokio::net::unix::pipe::Sender>,
-    /// Buffered async non-blocking reader connected to child `stdout`.
-    pub stdout: Option<BufReader<tokio::net::unix::pipe::Receiver>>,
-    stderr_task: Option<JoinHandle<()>>,
-}
-
-/// Running child MCP server handle (non-Unix compilation stub).
-#[cfg(not(unix))]
-pub struct ChildProcess {
-    /// Exclusive process-group ownership handle.
-    pub handle: ManagedGroupHandle<SystemProcessOps>,
-    /// Placeholder writer on non-Unix targets.
-    pub stdin: Option<tokio::io::Sink>,
-    /// Placeholder reader on non-Unix targets.
-    pub stdout: Option<BufReader<tokio::io::Empty>>,
-    stderr_task: Option<JoinHandle<()>>,
-}
-
-impl ChildProcess {
-    /// Returns the child leader PID.
-    #[must_use]
-    pub const fn pid(&self) -> i32 {
-        self.handle.pid()
-    }
-
-    /// Returns the child process group ID.
-    #[must_use]
-    pub const fn pgid(&self) -> i32 {
-        self.handle.pgid()
-    }
-
-    /// Drops child `stdin`, runs identity-anchored teardown under `timeout`,
-    /// and awaits the `stderr` forwarding task cleanly.
-    pub async fn teardown(&mut self, timeout: Duration) -> TeardownOutcome {
-        self.stdin.take();
-        let outcome = self.handle.teardown(timeout).await;
-        if let Some(task) = self.stderr_task.take() {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(200), task).await;
-        }
-        outcome
-    }
-}
-
-/// Spawns a child server process using the pinned absolute executable path
-/// via a non-searching, no-fallback `execve` launch primitive on Unix, with
-/// `stdin`/`stdout` piped and `stderr` forwarded to proxy `stderr`.
-///
-/// # Errors
-///
-/// Returns [`RevolverError::ProcessSpawn`] if `fork`, `chdir`, or `execve`
-/// fails (including `ENOEXEC` for headerless executable plain-text files).
-pub fn spawn_child_process(
-    executable: &Path,
-    args: &[String],
-    cwd: &Path,
-    env: &BTreeMap<String, String>,
-) -> Result<ChildProcess> {
-    #[cfg(unix)]
-    {
-        use tokio::net::unix::pipe::{Receiver, Sender};
-
-        let spawned = unix::spawn_execve_group(
-            executable,
-            args,
-            cwd,
-            env,
-            unix::StdioPlan::ChildPipes,
-        )?;
-        let stdin = match spawned.stdin {
-            Some(fd) => Some(Sender::from_owned_fd(fd).map_err(|err| {
-                RevolverError::ProcessSpawn(format!("stdin pipe: {err}"))
-            })?),
-            None => None,
-        };
-        let stdout = match spawned.stdout {
-            Some(fd) => {
-                let rx = Receiver::from_owned_fd(fd).map_err(|err| {
-                    RevolverError::ProcessSpawn(format!("stdout pipe: {err}"))
-                })?;
-                Some(BufReader::new(rx))
-            },
-            None => None,
-        };
-        let stderr_task = match spawned.stderr {
-            Some(fd) => {
-                let mut reader =
-                    Receiver::from_owned_fd(fd).map_err(|err| {
-                        RevolverError::ProcessSpawn(format!(
-                            "stderr pipe: {err}"
-                        ))
-                    })?;
-                Some(tokio::spawn(async move {
-                    use tokio::io::AsyncWriteExt;
-                    let mut sink = tokio::io::stderr();
-                    let mut buf = [0u8; 8192];
-                    while let Ok(n) = reader.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if sink.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                        let _ = sink.flush().await;
-                    }
-                }))
-            },
-            None => None,
-        };
-        Ok(ChildProcess {
-            handle: ManagedGroupHandle::new(
-                spawned.pid,
-                spawned.pid,
-                "child",
-                Arc::new(SystemProcessOps),
-            ),
-            stdin,
-            stdout,
-            stderr_task,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (executable, args, cwd, env);
-        Err(RevolverError::ProcessSpawn(
-            "process spawning is only supported on Unix platforms in 0.1"
-                .to_string(),
-        ))
-    }
-}
-
-/// Spawns an operator `--build-with` command in its own process group with
-/// null `stdin` and a single merged pipe capturing both `stdout` and `stderr`.
-///
-/// # Errors
-///
-/// Returns [`RevolverError::ProcessSpawn`] if spawning the shell fails.
-#[cfg(unix)]
-pub(crate) fn spawn_build_shell(
-    command: &str,
-    cwd: &Path,
-    ambient_env: &BTreeMap<String, String>,
-) -> Result<(
-    ManagedGroupHandle<SystemProcessOps>,
-    tokio::net::unix::pipe::Receiver,
-)> {
-    let sh_path = Path::new("/bin/sh");
-    let args = vec!["-c".to_string(), command.to_string()];
-    let spawned = unix::spawn_execve_group(
-        sh_path,
-        &args,
-        cwd,
-        ambient_env,
-        unix::StdioPlan::NullStdinMergedOutput,
-    )?;
-    let fd = spawned.stdout.ok_or_else(|| {
-        RevolverError::ProcessSpawn(
-            "build shell missing merged output pipe".to_string(),
-        )
-    })?;
-    let output_reader = tokio::net::unix::pipe::Receiver::from_owned_fd(fd)
-        .map_err(|err| {
-            RevolverError::ProcessSpawn(format!("build output pipe: {err}"))
-        })?;
-    let handle = ManagedGroupHandle::new(
-        spawned.pid,
-        spawned.pid,
-        "build",
-        Arc::new(SystemProcessOps),
-    );
-    Ok((handle, output_reader))
 }

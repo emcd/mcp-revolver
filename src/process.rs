@@ -8,18 +8,26 @@ mod unix;
 mod unix_ops;
 #[cfg(unix)]
 mod unix_pipes;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_ops;
+#[cfg(windows)]
+mod windows_pipes;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::{debug, error};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use self::spawn::spawn_build_shell;
+#[cfg(windows)]
+pub use self::spawn::spawn_child_process_utf16;
 pub use self::spawn::{
     ChildProcess, finalize_spawned_or_teardown, spawn_child_process,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use self::spawn::{RegisteredChildPipes, spawn_child_with_registrar};
 #[cfg(unix)]
 pub use self::unix::{
@@ -27,6 +35,10 @@ pub use self::unix::{
     read_exec_status_bounded, resolve_launch_outcome,
     validate_sigchld_disposition, validate_sigchld_reaping_policy,
 };
+#[cfg(windows)]
+pub(crate) use self::windows::WindowsEnvPlan;
+#[cfg(windows)]
+pub use self::windows_pipes::verify_named_pipe_peer_pid;
 
 /// Process-group signal sent while a handle retains signal authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,15 +277,26 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
 
         let start = Instant::now();
         let total_deadline = start + timeout;
-        let graceful_budget = timeout.mul_f64(0.40);
-        let term_budget = timeout.mul_f64(0.40);
-        let reserved_reap =
-            timeout.saturating_sub(graceful_budget + term_budget);
+        #[cfg(windows)]
+        let (graceful_budget, reserved_reap) = {
+            let graceful = timeout.mul_f64(0.80);
+            let reserved = timeout.saturating_sub(graceful);
+            (graceful, reserved)
+        };
+        #[cfg(not(windows))]
+        let (graceful_budget, term_budget, reserved_reap) = {
+            let graceful = timeout.mul_f64(0.40);
+            let term = timeout.mul_f64(0.40);
+            let reserved = timeout.saturating_sub(graceful + term);
+            (graceful, term, reserved)
+        };
         let reap_floor_deadline =
             total_deadline.checked_sub(reserved_reap).unwrap_or(start);
 
         let mut leader_exited = false;
-        // Phase 1: graceful wait (up to 40%, never touching reserved 20%).
+        // Phase 1: graceful stdin-close wait (up to 40% on Unix, up to 80% on
+        // Windows with zero outbound console-group signals, never touching the
+        // reserved 20% post-kill floor).
         let graceful_deadline =
             (start + graceful_budget).min(reap_floor_deadline);
         match self.wait_nonreaping_until(graceful_deadline).await {
@@ -291,9 +314,9 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             WaitNonReaping::StillRunning => {},
         }
 
-        // Phase 2: anchored escalation (SIGTERM up to 40%, then SIGKILL
-        // while still AnchoredActive so early-exit leader still cleans up
-        // in-group descendants).
+        // Phase 2 (Unix only): anchored SIGTERM escalation (up to 40%).
+        // Windows never sends outbound numeric GenerateConsoleCtrlEvent calls.
+        #[cfg(not(windows))]
         if !leader_exited {
             if let Err(errno) =
                 self.ops.signal_group(self.pgid, GroupSignal::Term)
@@ -319,22 +342,24 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             }
         }
 
-        // Always issue anchored SIGKILL to -pgid before releasing the anchor
-        // so any surviving in-group descendant is terminated even if the
+        // Always issue anchored unconditional termination (SIGKILL to -pgid on
+        // Unix; TerminateJobObject on Windows) before releasing the anchor so
+        // any surviving in-group/in-Job descendant is terminated even if the
         // leader exited early.
         if let Err(errno) = self.ops.signal_group(self.pgid, GroupSignal::Kill)
         {
             debug!(
                 pgid = self.pgid,
-                errno, "SIGKILL to process group returned error"
+                errno, "unconditional group termination returned error"
             );
         }
-        // Permanently revoke signal authority before reaping.
+        // Permanently revoke signal/termination authority before reaping.
         self.state = OwnershipState::RetiredReapOnly;
 
-        // Allow asynchronous kernel SIGKILL delivery to in-group descendants
-        // to settle while the leader still pins the PGID, before releasing
-        // the anchor via waitpid. Zero additional signals are sent.
+        // On Unix, allow asynchronous kernel SIGKILL delivery to in-group
+        // descendants to settle while the leader still pins the PGID, before
+        // releasing the anchor via waitpid. Zero additional signals are sent.
+        #[cfg(not(windows))]
         if leader_exited {
             let now = Instant::now();
             if total_deadline > now {
@@ -345,8 +370,11 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
                 }
             }
         }
+        #[cfg(windows)]
+        let _ = leader_exited;
 
-        // Phase 3: reap within reserved 20% + any unused earlier remainder.
+        // Phase 3: reap/wait and confirm within reserved 20% + unused earlier
+        // remainder.
         self.reap_and_confirm_until(total_deadline).await
     }
 
@@ -380,6 +408,13 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             match self.ops.try_reap(self.pid) {
                 ReapOutcome::Reaped(code) => {
                     self.state = OwnershipState::Reaped;
+                    #[cfg(windows)]
+                    {
+                        return self
+                            .confirm_windows_job_empty_until(code, deadline)
+                            .await;
+                    }
+                    #[cfg(not(windows))]
                     return match self
                         .ops
                         .probe_group_at_reap_boundary(self.pgid)
@@ -462,6 +497,64 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             tokio::time::sleep(poll_interval.min(deadline - now)).await;
         }
     }
+
+    #[cfg(windows)]
+    async fn confirm_windows_job_empty_until(
+        &self,
+        exit_code: i32,
+        deadline: Instant,
+    ) -> TeardownOutcome {
+        let poll_interval = Duration::from_millis(5);
+        loop {
+            match self.ops.probe_group_at_reap_boundary(self.pgid) {
+                GroupProbeOutcome::Absent => {
+                    return TeardownOutcome::Confirmed {
+                        exit_code: Some(exit_code),
+                    };
+                },
+                GroupProbeOutcome::Uncertain(errno) => {
+                    error!(
+                        pid = self.pid,
+                        pgid = self.pgid,
+                        source = self.source_kind,
+                        errno,
+                        "QueryInformationJobObject failed during teardown \
+                         confirmation"
+                    );
+                    return TeardownOutcome::Unconfirmed {
+                        pgid: self.pgid,
+                        reason: format!(
+                            "{} job {} confirmation query failed with error \
+                             {errno}",
+                            self.source_kind, self.pgid
+                        ),
+                    };
+                },
+                GroupProbeOutcome::Present => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        error!(
+                            pid = self.pid,
+                            pgid = self.pgid,
+                            source = self.source_kind,
+                            "Windows Job Object still had ActiveProcesses > 0 \
+                             at teardown deadline"
+                        );
+                        return TeardownOutcome::Unconfirmed {
+                            pgid: self.pgid,
+                            reason: format!(
+                                "{} job {} still had active processes at \
+                                 teardown deadline",
+                                self.source_kind, self.pgid
+                            ),
+                        };
+                    }
+                    tokio::time::sleep(poll_interval.min(deadline - now))
+                        .await;
+                },
+            }
+        }
+    }
 }
 
 impl<O: ProcessOps> Drop for ManagedGroupHandle<O> {
@@ -508,17 +601,35 @@ enum WaitNonReaping {
     LostProof(i32),
 }
 
-/// Real OS process-group operations implementation.
+/// Real OS process-group / Job Object operations implementation.
 ///
 /// Unconstructible outside this crate so safe external callers cannot mint
-/// real OS signal authority from raw numeric PIDs.
+/// real OS signal/termination authority from raw numeric PIDs.
+#[cfg(not(windows))]
 #[derive(Debug)]
 pub struct SystemProcessOps(());
+
+/// Real OS Job Object process operations implementation on Windows.
+///
+/// Holds per-handle private kernel `OwnedHandle`s for the leader process and
+/// its Job Object; unconstructible outside this crate.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct SystemProcessOps {
+    handles: windows_ops::WindowsProcessHandles,
+}
 
 impl SystemProcessOps {
     #[cfg(unix)]
     pub(crate) fn system() -> Arc<Self> {
         Arc::new(Self(()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows_handles(
+        handles: windows_ops::WindowsProcessHandles,
+    ) -> Arc<Self> {
+        Arc::new(Self { handles })
     }
 }
 
@@ -528,7 +639,12 @@ impl ProcessOps for SystemProcessOps {
         {
             unix::poll_exit_nonreaping(pid)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            self.handles.poll_exit_nonreaping()
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pid;
             PollExitOutcome::LostProof(0)
@@ -544,7 +660,12 @@ impl ProcessOps for SystemProcessOps {
         {
             unix::signal_group(pgid, sig)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = pgid;
+            self.handles.signal_group(sig)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (pgid, sig);
             Ok(())
@@ -556,7 +677,12 @@ impl ProcessOps for SystemProcessOps {
         {
             unix::try_reap(pid)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            self.handles.try_reap()
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pid;
             ReapOutcome::LostProof(0)
@@ -568,7 +694,12 @@ impl ProcessOps for SystemProcessOps {
         {
             unix::probe_group_at_reap_boundary(pgid)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = pgid;
+            self.handles.probe_job_empty()
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pgid;
             GroupProbeOutcome::Absent

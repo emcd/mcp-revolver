@@ -25,11 +25,12 @@ async fn resource_bounds_oversized_child_frame_and_inflight_cap() {
     let script_str = script.display().to_string();
     let ambient = current_ambient_env();
 
+    let shutdown_ms = if cfg!(windows) { "2000" } else { "400" };
     let cfg = build_config(
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "400",
+            shutdown_ms,
             "--",
             &script_str,
         ],
@@ -96,11 +97,12 @@ async fn oversized_upstream_stdin_frame_exits_nonzero_cleanly() {
     let script_str = script.display().to_string();
     let ambient = current_ambient_env();
 
+    let shutdown_ms = if cfg!(windows) { "2000" } else { "400" };
     let cfg = build_config(
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "400",
+            shutdown_ms,
             "--",
             &script_str,
         ],

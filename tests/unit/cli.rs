@@ -140,6 +140,8 @@ fn resolves_relative_cwd_and_rejects_missing_cwd() {
     let tmp = TempDir::new().expect("tempdir");
     let sub = tmp.path().join("subproject");
     fs::create_dir(&sub).expect("create subproject");
+    let expected_name = if cfg!(windows) { "srv.exe" } else { "srv" };
+    let rel_cmd = format!("./{expected_name}");
     create_shebang_script(&sub, "srv");
 
     let cli = parse_cli_args([
@@ -147,14 +149,14 @@ fn resolves_relative_cwd_and_rejects_missing_cwd() {
         "--cwd",
         "./subproject",
         "--",
-        "./srv",
+        &rel_cmd,
     ])
     .expect("parse");
     let config =
         ProxyConfig::from_cli_with_context(cli, tmp.path(), &BTreeMap::new())
             .expect("valid relative cwd");
     assert_eq!(config.cwd, fs::canonicalize(&sub).expect("canon"));
-    assert_eq!(config.resolved_command, config.cwd.join("srv"));
+    assert_eq!(config.resolved_command, config.cwd.join(expected_name));
 
     let missing_cli = parse_cli_args([
         "mcp-revolver",

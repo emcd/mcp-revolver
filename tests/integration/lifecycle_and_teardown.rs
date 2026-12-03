@@ -218,6 +218,7 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
     let timeout_build_cmd = "sleep 10";
     #[cfg(windows)]
     let timeout_build_cmd = "ping -n 15 127.0.0.1 >nul";
+    let timeout_shutdown_ms = if cfg!(windows) { "1500" } else { "300" };
     let cfg_timeout = build_config(
         &[
             "mcp-revolver",
@@ -226,7 +227,7 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
             "--build-timeout-ms",
             "120",
             "--shutdown-timeout-ms",
-            "300",
+            timeout_shutdown_ms,
             "--",
             &script_str,
         ],

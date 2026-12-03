@@ -184,6 +184,9 @@ async fn terminal_reap_timeout_revokes_signal_authority_before_drop() {
         ));
         assert_eq!(handle.ownership_state(), OwnershipState::RetiredReapOnly);
         signals_after_teardown = ops.signal_count();
+        #[cfg(windows)]
+        assert_eq!(signals_after_teardown, 1); // Handle-only KILL while anchored.
+        #[cfg(not(windows))]
         assert_eq!(signals_after_teardown, 2); // TERM + KILL while anchored.
         assert_eq!(ops.probe_count(), 0);
     }
@@ -501,9 +504,13 @@ async fn post_spawn_setup_fault_unconfirmed_propagates_terminal_error() {
     // verify exactly the anchored TERM+KILL occurred before retirement and
     // zero extra signals were emitted by Drop.
     let sigs = ops.signals.lock().expect("signals");
+    #[cfg(windows)]
+    let expected_sigs = vec![(55001, GroupSignal::Kill)];
+    #[cfg(not(windows))]
+    let expected_sigs =
+        vec![(55001, GroupSignal::Term), (55001, GroupSignal::Kill)];
     assert_eq!(
-        *sigs,
-        vec![(55001, GroupSignal::Term), (55001, GroupSignal::Kill)],
+        *sigs, expected_sigs,
         "Drop after reap timeout must emit zero additional signals"
     );
 }

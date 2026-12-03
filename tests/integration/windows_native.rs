@@ -613,7 +613,8 @@ async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
     let echo_resp: Value = serde_json::from_str(&line).expect("json");
     let (_, echo_body) = parse_tool_result(&echo_resp);
     let child_pid = echo_body["pid"].as_u64().expect("child pid") as u32;
-    let child_handle = open_process_sync(child_pid);
+    let child_handle = open_process_sync(child_pid)
+        .expect("live child handle must open before sending Ctrl-Break");
 
     // Deliver inbound CTRL_BREAK_EVENT strictly to proxy_pid's console process
     // group while keeping upstream stdin OPEN so EOF cannot mask Ctrl-Break.
@@ -639,15 +640,168 @@ async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
         Some(0),
         "expected clean exit 0 on inbound Ctrl-Break"
     );
-    if let Some(ch) = child_handle {
-        let exited = unsafe {
-            WaitForSingleObject(ch.as_raw_handle(), 3000) == WAIT_OBJECT_0
-        };
-        assert!(exited, "wrapped child must exit on inbound Ctrl-Break");
-    }
+    let exited = unsafe {
+        WaitForSingleObject(child_handle.as_raw_handle(), 3000)
+            == WAIT_OBJECT_0
+    };
+    assert!(exited, "wrapped child must exit on inbound Ctrl-Break");
     let log_text = fs::read_to_string(&log_file).expect("read log file");
     assert!(
         log_text.contains("Ctrl-Break"),
         "expected Ctrl-Break shutdown log entry, got: {log_text}"
+    );
+}
+
+#[tokio::test]
+async fn windows_binary_handles_inbound_ctrl_c_cleanly_in_isolated_console() {
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    write_state(&state_file, &default_state());
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp.py", &state_file);
+    let py = find_python3();
+    let log_file = tmp.path().join("ctrl_c.log");
+    let result_file = tmp.path().join("ctrl_c_result.json");
+    let helper_script = tmp.path().join("run_ctrl_c.py");
+    let bin = env!("CARGO_BIN_EXE_mcp-revolver");
+
+    // Spawn a Python driver in its own CREATE_NEW_CONSOLE so CTRL_C_EVENT is
+    // isolated from cargo-nextest. The driver spawns mcp-revolver.exe BEFORE
+    // setting SetConsoleCtrlHandler(None, 1) on itself (so mcp-revolver.exe
+    // never inherits the Ctrl-C ignore flag), opens a positive SYNCHRONIZE
+    // handle to the live wrapped child, delivers
+    // GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) while keeping proxy stdin
+    // OPEN, and verifies clean exit 0 + child exit.
+    let helper_py = r#"
+import ctypes
+import json
+import subprocess
+import sys
+
+k32 = ctypes.windll.kernel32
+k32.SetConsoleCtrlHandler.argtypes = [ctypes.c_void_p, ctypes.c_int]
+k32.SetConsoleCtrlHandler.restype = ctypes.c_int
+k32.GenerateConsoleCtrlEvent.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+k32.GenerateConsoleCtrlEvent.restype = ctypes.c_int
+k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+k32.OpenProcess.restype = ctypes.c_void_p
+k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+k32.WaitForSingleObject.restype = ctypes.c_uint32
+k32.CloseHandle.argtypes = [ctypes.c_void_p]
+k32.CloseHandle.restype = ctypes.c_int
+
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0
+CTRL_C_EVENT = 0
+
+bin_path, py_path, script_path, log_path, result_path = sys.argv[1:6]
+
+proc = subprocess.Popen(
+    [
+        bin_path,
+        "--log-level", "info",
+        "--log-file", log_path,
+        "--shutdown-timeout-ms", "500",
+        "--",
+        py_path,
+        script_path,
+    ],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    encoding="utf-8",
+)
+
+def send(obj):
+    proc.stdin.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    proc.stdin.flush()
+
+send({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "ctrl-c-test", "version": "0.1"},
+    },
+})
+init_resp = json.loads(proc.stdout.readline())
+assert init_resp["id"] == 1
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+send({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {"name": "echo_info", "arguments": {}},
+})
+echo_resp = json.loads(proc.stdout.readline())
+echo_body = json.loads(echo_resp["result"]["content"][0]["text"])
+child_pid = int(echo_body["pid"])
+
+# Ignore CTRL_C_EVENT in the driver only AFTER mcp-revolver.exe has spawned so
+# the ignore attribute is never inherited by mcp-revolver.exe.
+assert k32.SetConsoleCtrlHandler(None, 1) != 0
+
+child_handle = k32.OpenProcess(SYNCHRONIZE, 0, child_pid)
+assert child_handle, f"OpenProcess failed for live child pid {child_pid}"
+try:
+    sent = k32.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
+    assert sent != 0, "GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) failed"
+    rc = proc.wait(timeout=10)
+    proc.stdin.close()
+    child_wait = k32.WaitForSingleObject(child_handle, 3000)
+finally:
+    k32.CloseHandle(child_handle)
+
+with open(result_path, "w", encoding="utf-8") as fh:
+    json.dump(
+        {"exitCode": rc, "childExited": child_wait == WAIT_OBJECT_0},
+        fh,
+    )
+"#;
+    fs::write(&helper_script, helper_py).expect("write ctrl-c helper");
+
+    let status = tokio::time::timeout(
+        Duration::from_secs(20),
+        Command::new(&py)
+            .arg(&helper_script)
+            .arg(bin)
+            .arg(&py)
+            .arg(&script)
+            .arg(&log_file)
+            .arg(&result_file)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .expect("Ctrl-C isolated console helper timed out")
+    .expect("spawn Ctrl-C isolated console helper");
+    assert!(
+        status.success(),
+        "Ctrl-C isolated console helper failed with status {status:?}"
+    );
+
+    let result_raw =
+        fs::read_to_string(&result_file).expect("read Ctrl-C result file");
+    let result: Value =
+        serde_json::from_str(&result_raw).expect("parse Ctrl-C result json");
+    assert_eq!(
+        result["exitCode"], 0,
+        "expected clean exit 0 on inbound Ctrl-C: {result}"
+    );
+    assert_eq!(
+        result["childExited"], true,
+        "wrapped child must exit cleanly on inbound Ctrl-C: {result}"
+    );
+    let log_text = fs::read_to_string(&log_file).expect("read Ctrl-C log");
+    assert!(
+        log_text.contains("Ctrl-C"),
+        "expected Ctrl-C shutdown log entry, got: {log_text}"
     );
 }

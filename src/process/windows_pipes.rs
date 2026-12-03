@@ -5,7 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::os::windows::io::{
     AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle,
 };
@@ -146,17 +146,42 @@ fn build_current_user_protected_sd() -> Result<LocalSecurityDescriptor> {
             "GetTokenInformation(TokenUser) size query failed: {last_err}"
         )));
     }
+    let min_footprint = size_of::<TOKEN_USER>();
+    if (needed as usize) < min_footprint {
+        return Err(RevolverError::ProcessSpawn(format!(
+            "GetTokenInformation(TokenUser) reported buffer size {needed} \
+             smaller than TOKEN_USER ({min_footprint} bytes)"
+        )));
+    }
 
-    let mut buf = vec![0u8; needed as usize];
-    // SAFETY: `buf` has at least `needed` writable bytes and is valid for
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct AlignedBlock([u8; 16]);
+
+    const {
+        assert!(align_of::<AlignedBlock>() >= align_of::<TOKEN_USER>());
+    }
+
+    let block_count = (needed as usize).div_ceil(size_of::<AlignedBlock>());
+    let mut buf = vec![AlignedBlock([0u8; 16]); block_count];
+    let buf_byte_len = buf.len() * size_of::<AlignedBlock>();
+    let buf_cap_u32 = u32::try_from(buf_byte_len).map_err(|_| {
+        RevolverError::ProcessSpawn(
+            "GetTokenInformation(TokenUser) buffer exceeds u32::MAX"
+                .to_string(),
+        )
+    })?;
+    let mut returned_len: u32 = 0;
+    // SAFETY: `buf` is 16-byte aligned (verified >= `align_of::<TOKEN_USER>()`
+    // at compile time) and provides `buf_cap_u32 >= needed` writable bytes for
     // `TokenUser` output.
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
             TokenUser,
             buf.as_mut_ptr().cast::<c_void>(),
-            needed,
-            &mut needed,
+            buf_cap_u32,
+            &mut returned_len,
         )
     };
     if ok == 0 {
@@ -165,9 +190,19 @@ fn build_current_user_protected_sd() -> Result<LocalSecurityDescriptor> {
             io::Error::last_os_error()
         )));
     }
+    if (returned_len as usize) < min_footprint
+        || (returned_len as usize) > buf_byte_len
+    {
+        return Err(RevolverError::ProcessSpawn(format!(
+            "GetTokenInformation(TokenUser) returned invalid length \
+             {returned_len} (expected {min_footprint}..={buf_byte_len})"
+        )));
+    }
 
-    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` at
-    // the start of `buf`; `buf` stays alive while `sid_ptr` is read.
+    // SAFETY: `buf` is 16-byte aligned (>= `align_of::<TOKEN_USER>()`),
+    // initialized by `GetTokenInformation(TokenUser)` with at least
+    // `size_of::<TOKEN_USER>()` bytes, and remains alive and unmutated while
+    // `sid_ptr` (pointing into trailing SID bytes inside `buf`) is read.
     let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
     let sid_ptr = token_user.User.Sid;
     if sid_ptr.is_null() {

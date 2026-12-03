@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::{align_of, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -35,8 +35,8 @@ use super::windows_pipes::{
 };
 use super::{ManagedGroupHandle, SystemProcessOps};
 use crate::cli::{
-    build_windows_command_line, serialize_windows_env_block_utf16,
-    verify_windows_pe_file,
+    build_windows_command_line, is_ambiguous_windows_relative_path,
+    serialize_windows_env_block_utf16, verify_windows_pe_file,
 };
 use crate::error::{Result, RevolverError};
 
@@ -85,14 +85,29 @@ pub(crate) struct SpawnedWindowsGroup {
     pub(crate) stderr: Option<OwnedHandle>,
 }
 
-/// RAII guard for a Win32 `PROC_THREAD_ATTRIBUTE_LIST` allocation.
+/// 16-byte-aligned backing storage block satisfying Win32 pointer/struct
+/// alignment requirements on both `x86_64` and `aarch64` Windows for opaque
+/// `PROC_THREAD_ATTRIBUTE_LIST` buffers.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AlignedAttrBlock([u8; 16]);
+
+/// RAII guard for a Win32 `PROC_THREAD_ATTRIBUTE_LIST` allocation backed by
+/// explicitly 16-byte-aligned storage.
 struct ProcThreadAttrList {
-    buf: Vec<u8>,
+    buf: Vec<AlignedAttrBlock>,
     initialized: bool,
 }
 
 impl ProcThreadAttrList {
     fn new(attribute_count: u32) -> Result<Self> {
+        const {
+            assert!(
+                align_of::<AlignedAttrBlock>() >= align_of::<*mut c_void>()
+            );
+            assert!(align_of::<AlignedAttrBlock>() >= align_of::<usize>());
+        }
+
         let mut size: usize = 0;
         // SAFETY: Querying required byte size for `attribute_count` entries.
         let _ = unsafe {
@@ -113,15 +128,19 @@ impl ProcThreadAttrList {
                  {last_err}"
             )));
         }
-        let mut buf = vec![0u8; size];
-        // SAFETY: `buf` has exact size returned by the size query.
+        let blocks = size.div_ceil(size_of::<AlignedAttrBlock>());
+        let mut buf = vec![AlignedAttrBlock([0u8; 16]); blocks];
+        let mut capacity = blocks * size_of::<AlignedAttrBlock>();
+        // SAFETY: `buf` is 16-byte aligned (verified >= pointer/usize
+        // alignment at compile time) and provides `capacity >= size` writable
+        // bytes for Win32 `PROC_THREAD_ATTRIBUTE_LIST` initialization.
         let ok = unsafe {
             InitializeProcThreadAttributeList(
                 buf.as_mut_ptr().cast::<c_void>()
                     as LPPROC_THREAD_ATTRIBUTE_LIST,
                 attribute_count,
                 0,
-                &mut size,
+                &mut capacity,
             )
         };
         if ok == 0 {
@@ -233,6 +252,17 @@ pub(crate) async fn spawn_windows_job_group(
     source_kind: &'static str,
     teardown_timeout: Duration,
 ) -> Result<SpawnedWindowsGroup> {
+    if !executable.is_absolute()
+        || executable
+            .to_str()
+            .is_some_and(is_ambiguous_windows_relative_path)
+    {
+        return Err(RevolverError::ProcessSpawn(format!(
+            "Windows executable path '{}' must be strictly absolute \
+             (drive-relative and root-relative paths are refused)",
+            executable.display()
+        )));
+    }
     verify_windows_pe_file(&executable.to_string_lossy(), executable)
         .map_err(|err| RevolverError::ProcessSpawn(err.to_string()))?;
 

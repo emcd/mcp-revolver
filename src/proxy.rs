@@ -22,9 +22,13 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+#[cfg(windows)]
+use crate::build::run_build_command_native_ambient;
 use crate::build::{BuildOutcome, run_build_command};
 use crate::cli::ProxyConfig;
 use crate::error::{Result, RevolverError};
+#[cfg(windows)]
+use crate::process::spawn_child_process_utf16;
 use crate::process::{
     ChildProcess, PollExitOutcome, TeardownOutcome, spawn_child_process,
 };
@@ -84,6 +88,41 @@ pub trait ProxyRuntime: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'a, TeardownOutcome>;
 
+    /// Spawns a child process on Windows directly from native UTF-16
+    /// `(name, value)` environment entries without UTF-8 conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevolverError::ProcessSpawn`] if launch or stream setup fails
+    /// with confirmed cleanup, or [`RevolverError::TeardownUnconfirmed`] if
+    /// post-spawn cleanup cannot be confirmed.
+    #[cfg(windows)]
+    fn spawn_child_utf16<'a>(
+        &'a self,
+        executable: &'a Path,
+        args: &'a [String],
+        cwd: &'a Path,
+        env_utf16: &'a [(Vec<u16>, Vec<u16>)],
+        teardown_timeout: Duration,
+    ) -> BoxFuture<'a, Result<ChildProcess>> {
+        let fallback: BTreeMap<String, String> = env_utf16
+            .iter()
+            .map(|(k, v)| {
+                (String::from_utf16_lossy(k), String::from_utf16_lossy(v))
+            })
+            .collect();
+        Box::pin(async move {
+            self.spawn_child(
+                executable,
+                args,
+                cwd,
+                &fallback,
+                teardown_timeout,
+            )
+            .await
+        })
+    }
+
     /// Executes `--build-with` under `build_timeout` and `shutdown_timeout`.
     fn run_build<'a>(
         &'a self,
@@ -94,6 +133,28 @@ pub trait ProxyRuntime: Send + Sync {
         shutdown_timeout: Duration,
         shutdown_rx: &'a mut watch::Receiver<bool>,
     ) -> BoxFuture<'a, BuildOutcome>;
+
+    /// Executes `--build-with` on Windows inheriting the proxy's native
+    /// ambient environment unchanged (`lpEnvironment = NULL`).
+    #[cfg(windows)]
+    fn run_build_native<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a Path,
+        ambient_env: &'a BTreeMap<String, String>,
+        build_timeout: Duration,
+        shutdown_timeout: Duration,
+        shutdown_rx: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, BuildOutcome> {
+        self.run_build(
+            command,
+            cwd,
+            ambient_env,
+            build_timeout,
+            shutdown_timeout,
+            shutdown_rx,
+        )
+    }
 }
 
 /// Default production [`ProxyRuntime`] delegating directly to OS process
@@ -115,6 +176,24 @@ impl ProxyRuntime for SystemProxyRuntime {
             args,
             cwd,
             env,
+            teardown_timeout,
+        ))
+    }
+
+    #[cfg(windows)]
+    fn spawn_child_utf16<'a>(
+        &'a self,
+        executable: &'a Path,
+        args: &'a [String],
+        cwd: &'a Path,
+        env_utf16: &'a [(Vec<u16>, Vec<u16>)],
+        teardown_timeout: Duration,
+    ) -> BoxFuture<'a, Result<ChildProcess>> {
+        Box::pin(spawn_child_process_utf16(
+            executable,
+            args,
+            cwd,
+            env_utf16,
             teardown_timeout,
         ))
     }
@@ -145,6 +224,25 @@ impl ProxyRuntime for SystemProxyRuntime {
             shutdown_rx,
         ))
     }
+
+    #[cfg(windows)]
+    fn run_build_native<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a Path,
+        _ambient_env: &'a BTreeMap<String, String>,
+        build_timeout: Duration,
+        shutdown_timeout: Duration,
+        shutdown_rx: &'a mut watch::Receiver<bool>,
+    ) -> BoxFuture<'a, BuildOutcome> {
+        Box::pin(run_build_command_native_ambient(
+            command,
+            cwd,
+            build_timeout,
+            shutdown_timeout,
+            shutdown_rx,
+        ))
+    }
 }
 
 /// Async restartable stdio MCP proxy session parameterized over generic
@@ -163,6 +261,8 @@ impl ProxyRuntime for SystemProxyRuntime {
 pub struct ProxySession<R: ProxyRuntime = SystemProxyRuntime> {
     config: ProxyConfig,
     ambient_env: BTreeMap<String, String>,
+    #[cfg(windows)]
+    native_windows_ambient: Option<Vec<(Vec<u16>, Vec<u16>)>>,
     runtime: Arc<R>,
 }
 
@@ -177,6 +277,56 @@ impl ProxySession<SystemProxyRuntime> {
         Self {
             config,
             ambient_env,
+            #[cfg(windows)]
+            native_windows_ambient: None,
+            runtime: Arc::new(SystemProxyRuntime),
+        }
+    }
+
+    /// Constructs a production [`ProxySession`] capturing the current
+    /// process's native ambient environment.
+    ///
+    /// On Windows, captures the native ordered UTF-16 block via
+    /// `GetEnvironmentStringsW` without UTF-8 conversion or panicking on
+    /// unpaired surrogates, preserving `=X:` drive-cwd entries for children
+    /// and running `--build-with` with the inherited native ambient
+    /// environment unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevolverError::InvalidConfig`] on Windows if
+    /// `GetEnvironmentStringsW` fails.
+    pub fn from_process_env(config: ProxyConfig) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let native = crate::cli::capture_native_windows_env()?;
+            Ok(Self {
+                config,
+                ambient_env: BTreeMap::new(),
+                native_windows_ambient: Some(native),
+                runtime: Arc::new(SystemProxyRuntime),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let ambient_env: BTreeMap<String, String> =
+                std::env::vars().collect();
+            Ok(Self::new(config, ambient_env))
+        }
+    }
+
+    /// Constructs a production Windows [`ProxySession`] backed by an explicit
+    /// native UTF-16 ambient environment entry list.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_native_windows_env(
+        config: ProxyConfig,
+        native_env: Vec<(Vec<u16>, Vec<u16>)>,
+    ) -> Self {
+        Self {
+            config,
+            ambient_env: BTreeMap::new(),
+            native_windows_ambient: Some(native_env),
             runtime: Arc::new(SystemProxyRuntime),
         }
     }
@@ -193,6 +343,8 @@ impl<R: ProxyRuntime + 'static> ProxySession<R> {
         Self {
             config,
             ambient_env,
+            #[cfg(windows)]
+            native_windows_ambient: None,
             runtime,
         }
     }
@@ -224,6 +376,8 @@ impl<R: ProxyRuntime + 'static> ProxySession<R> {
         let mut coord = ProxyCoordinator {
             config: self.config,
             ambient_env: self.ambient_env,
+            #[cfg(windows)]
+            native_windows_ambient: self.native_windows_ambient,
             runtime: self.runtime,
             outbound_tx,
             client_rx,
@@ -406,6 +560,8 @@ impl ActiveChild {
 pub(super) struct ProxyCoordinator<R: ProxyRuntime> {
     pub(super) config: ProxyConfig,
     pub(super) ambient_env: BTreeMap<String, String>,
+    #[cfg(windows)]
+    pub(super) native_windows_ambient: Option<Vec<(Vec<u16>, Vec<u16>)>>,
     pub(super) runtime: Arc<R>,
     pub(super) outbound_tx: mpsc::Sender<Vec<u8>>,
     pub(super) client_rx: mpsc::Receiver<ClientInput>,
@@ -526,27 +682,77 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
     }
 
     pub(super) async fn spawn_initial_child(&mut self) {
-        let env = match self
-            .config
-            .resolve_environment(&self.ambient_env, None)
+        #[cfg(windows)]
+        let spawn_result = if let Some(ref native_env) =
+            self.native_windows_ambient
         {
-            Ok(env) => env,
-            Err(err) => {
-                error!(%err, "failed to resolve initial child environment");
-                return;
-            },
+            let env_utf16 = match self
+                .config
+                .resolve_windows_environment_utf16(native_env, None)
+            {
+                Ok(env) => env,
+                Err(err) => {
+                    error!(%err, "failed to resolve initial child environment");
+                    return;
+                },
+            };
+            self.runtime
+                .spawn_child_utf16(
+                    &self.config.resolved_command,
+                    &self.config.default_args,
+                    &self.config.cwd,
+                    &env_utf16,
+                    self.config.shutdown_timeout,
+                )
+                .await
+        } else {
+            let env =
+                match self.config.resolve_environment(&self.ambient_env, None)
+                {
+                    Ok(env) => env,
+                    Err(err) => {
+                        error!(
+                            %err,
+                            "failed to resolve initial child environment"
+                        );
+                        return;
+                    },
+                };
+            self.runtime
+                .spawn_child(
+                    &self.config.resolved_command,
+                    &self.config.default_args,
+                    &self.config.cwd,
+                    &env,
+                    self.config.shutdown_timeout,
+                )
+                .await
         };
-        match self
-            .runtime
-            .spawn_child(
-                &self.config.resolved_command,
-                &self.config.default_args,
-                &self.config.cwd,
-                &env,
-                self.config.shutdown_timeout,
-            )
-            .await
-        {
+        #[cfg(not(windows))]
+        let spawn_result = {
+            let env =
+                match self.config.resolve_environment(&self.ambient_env, None)
+                {
+                    Ok(env) => env,
+                    Err(err) => {
+                        error!(
+                            %err,
+                            "failed to resolve initial child environment"
+                        );
+                        return;
+                    },
+                };
+            self.runtime
+                .spawn_child(
+                    &self.config.resolved_command,
+                    &self.config.default_args,
+                    &self.config.cwd,
+                    &env,
+                    self.config.shutdown_timeout,
+                )
+                .await
+        };
+        match spawn_result {
             Ok(process) => {
                 info!(
                     pid = process.pid(),

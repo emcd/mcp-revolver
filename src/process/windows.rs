@@ -57,6 +57,14 @@ pub(crate) enum StdioPlan {
     NullStdinMergedOutput,
 }
 
+/// Command-line construction plan for a Windows spawned process.
+pub(crate) enum CommandLinePlan<'a> {
+    /// Standard MSVC / `CommandLineToArgvW` quoting of `executable` + `args`.
+    Argv(&'a [String]),
+    /// Explicit raw command line (used for pinned `cmd.exe /d /s /c "..."`).
+    Raw(&'a str),
+}
+
 /// Environment block strategy for a Windows spawned process.
 pub(crate) enum WindowsEnvPlan<'a> {
     /// Explicit native UTF-16 `(name, value)` entries serialized into a sorted
@@ -237,8 +245,7 @@ pub(crate) fn resolve_system_cmd_exe() -> Result<PathBuf> {
 /// fails.
 pub(crate) async fn spawn_windows_job_group(
     executable: &Path,
-    command_line_override: Option<&str>,
-    args: &[String],
+    cmd_plan: CommandLinePlan<'_>,
     cwd: &Path,
     env_plan: WindowsEnvPlan<'_>,
     stdio_plan: StdioPlan,
@@ -270,9 +277,9 @@ pub(crate) async fn spawn_windows_job_group(
         ));
     }
 
-    let cmd_str = match command_line_override {
-        Some(raw) => raw.to_string(),
-        None => {
+    let cmd_str = match cmd_plan {
+        CommandLinePlan::Raw(raw) => raw.to_string(),
+        CommandLinePlan::Argv(args) => {
             build_windows_command_line(&executable.to_string_lossy(), args)
         },
     };
@@ -358,7 +365,7 @@ pub(crate) async fn spawn_windows_job_group(
             &app_name_wide,
             &mut cmd_line_wide,
             &cwd_wide,
-            env_block.as_mut().map(Vec::as_mut_slice),
+            env_block.as_deref_mut(),
             &job_handle,
             client_stdin,
             client_stdout,

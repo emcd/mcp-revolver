@@ -334,8 +334,7 @@ where
 {
     let spawned = windows::spawn_windows_job_group(
         executable,
-        None,
-        args,
+        windows::CommandLinePlan::Argv(args),
         cwd,
         windows::WindowsEnvPlan::ExplicitUtf16(env_utf16),
         windows::StdioPlan::ChildPipes,
@@ -571,8 +570,7 @@ pub(crate) async fn spawn_build_shell(
     let raw_cmdline = format!("{cmd_exe_quoted} /d /s /c \"{command}\"");
     let spawned = windows::spawn_windows_job_group(
         &cmd_path,
-        Some(&raw_cmdline),
-        &[],
+        windows::CommandLinePlan::Raw(&raw_cmdline),
         cwd,
         env_plan,
         windows::StdioPlan::NullStdinMergedOutput,

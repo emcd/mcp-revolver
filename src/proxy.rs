@@ -250,14 +250,20 @@ impl ProxyRuntime for SystemProxyRuntime {
 ///
 /// # Host Preconditions
 ///
-/// When backed by [`SystemProxyRuntime`] on Unix, embedding hosts must uphold
-/// the lifetime-wide process preconditions documented on
-/// [`spawn_child_process`]: preserve `SIGCHLD` as `SIG_DFL` without
-/// `SA_NOCLDWAIT` for the entire lifetime of managed child and build leaders,
-/// run no competing waiter (`waitpid(-1)` or custom `SIGCHLD` reaper), and
-/// avoid concurrent unrelated process creation that can inherit descriptors
-/// (including `fork()` and host spawn APIs) while spawning on platforms
-/// without atomic `pipe2(O_CLOEXEC)`.
+/// When backed by [`SystemProxyRuntime`], embedding hosts must uphold the
+/// lifetime-wide platform preconditions documented on [`spawn_child_process`]:
+/// - **Unix:** preserve `SIGCHLD` as `SIG_DFL` without `SA_NOCLDWAIT` for the
+///   entire lifetime of managed child and build leaders, run no competing
+///   waiter (`waitpid(-1)` or custom `SIGCHLD` reaper), and avoid concurrent
+///   unrelated process creation that can inherit descriptors while spawning on
+///   targets without atomic `pipe2(O_CLOEXEC)`.
+/// - **Windows:** avoid concurrent unrelated `CreateProcessW(...,
+///   bInheritHandles = TRUE)` calls without an attribute list during spawns;
+///   treat private Job-handle kill-on-close as lifecycle management for
+///   Job-contained members (not a same-user security sandbox), and note that
+///   cooperative shutdown via `shutdown_rx` drives bounded teardown to a
+///   deterministic exit code whereas abrupt future drop engages the
+///   asynchronous Job-close backstop without a confirmation verdict.
 pub struct ProxySession<R: ProxyRuntime = SystemProxyRuntime> {
     config: ProxyConfig,
     ambient_env: BTreeMap<String, String>,

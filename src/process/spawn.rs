@@ -128,35 +128,49 @@ where
 }
 
 /// Spawns a child server process using the pinned absolute executable path
-/// via a non-searching, no-fallback `execve` launch primitive on Unix, with
-/// `stdin`/`stdout` piped and `stderr` forwarded to proxy `stderr`.
+/// via a non-searching, no-fallback launch primitive (`execve` on Unix;
+/// explicit-`lpApplicationName` `CreateProcessW` on a verified native PE
+/// `.exe` on Windows), with `stdin`/`stdout` piped and `stderr` forwarded to
+/// proxy `stderr`.
 ///
 /// Ownership via [`ManagedGroupHandle`] is acquired immediately upon
-/// group establishment. If subsequent async stream registration fails,
+/// group/Job establishment. If subsequent async stream registration fails,
 /// bounded identity-anchored teardown runs under `teardown_timeout`,
 /// returning [`RevolverError::TeardownUnconfirmed`] if cleanup cannot be
 /// confirmed.
 ///
 /// # Host Preconditions
 ///
-/// Embedding hosts using real Unix process spawning must uphold these
+/// Embedding hosts using real OS process spawning must uphold these
 /// process-wide invariants for the entire lifetime of all managed children:
-/// - `SIGCHLD` must remain `SIG_DFL` without `SA_NOCLDWAIT` (preflight
-///   rejects non-default dispositions before `fork()` without mutating host
-///   policy, but cannot detect subsequent disposition changes).
-/// - No competing waiter (such as `waitpid(-1)` or a custom `SIGCHLD` reaper)
-///   may collect managed leaders while handles are live.
-/// - On Unix platforms without atomic `pipe2(O_CLOEXEC)` (such as macOS),
-///   library-internal spawns serialize pipe setup with `fork()`, while
-///   unrelated host process creation that can inherit descriptors (including
-///   `fork()` and host spawn APIs) must not race concurrently with spawns.
+/// - **Unix:** `SIGCHLD` must remain `SIG_DFL` without `SA_NOCLDWAIT`
+///   (preflight rejects non-default dispositions before `fork()` without
+///   mutating host policy, but cannot detect subsequent disposition changes);
+///   no competing waiter (such as `waitpid(-1)` or a custom `SIGCHLD` reaper)
+///   may collect managed leaders while handles are live; on Unix targets
+///   without atomic `pipe2(O_CLOEXEC)` (such as macOS), avoid concurrent
+///   unrelated host process creation that can inherit descriptors while
+///   library spawns are in flight.
+/// - **Windows:** Library spawns isolate their own `HANDLE_FLAG_INHERIT` +
+///   `CreateProcessW` window under a crate-internal lock and pass stdio-only
+///   `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, but unrelated host code in the same
+///   process must not race raw `CreateProcessW(..., bInheritHandles = TRUE)`
+///   calls without an attribute list during spawns. Job Object kill-on-close
+///   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) is lifecycle management (not a
+///   same-user security sandbox): it applies strictly to Job-contained members
+///   upon closure of the proxy's last private Job handle, assumes no external
+///   actor with privilege over the proxy duplicates that handle, does not
+///   govern work delegated to external services outside the Job, and makes no
+///   claim of synchronous exit completion on abrupt future drop or OS-forced
+///   process termination. Argument delivery follows standard MSVC /
+///   `CommandLineToArgvW` quoting rules.
 ///
 /// # Errors
 ///
-/// Returns [`RevolverError::ProcessSpawn`] if preflight validation, `fork`,
-/// `chdir`, `execve`, or stream registration fails with confirmed cleanup, or
-/// [`RevolverError::TeardownUnconfirmed`] if post-spawn cleanup cannot be
-/// confirmed.
+/// Returns [`RevolverError::ProcessSpawn`] if preflight validation, launch,
+/// enclosing-Job association, peer verification, or stream registration fails
+/// with confirmed cleanup, or [`RevolverError::TeardownUnconfirmed`] if
+/// post-spawn cleanup cannot be confirmed.
 pub async fn spawn_child_process(
     executable: &Path,
     args: &[String],

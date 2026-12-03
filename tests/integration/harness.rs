@@ -17,18 +17,39 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// Locates an absolute `python3` interpreter path so generated fixture scripts
-/// work even when `--clear-environment` empties `PATH`.
+/// Locates an absolute Python interpreter path (`python3` on Unix,
+/// `python.exe` on Windows) so generated fixture scripts work cleanly across
+/// platforms even when `--clear-environment` empties `PATH`.
 pub fn find_python3() -> PathBuf {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("python3");
-            if candidate.is_file() {
-                return candidate;
+    #[cfg(windows)]
+    {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in ["python.exe", "python3.exe"] {
+                    let candidate = dir.join(name);
+                    if candidate.is_file()
+                        && fs::metadata(&candidate)
+                            .is_ok_and(|meta| meta.len() > 0)
+                    {
+                        return candidate;
+                    }
+                }
             }
         }
+        PathBuf::from("python.exe")
     }
-    PathBuf::from("/usr/bin/python3")
+    #[cfg(not(windows))]
+    {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("python3");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from("/usr/bin/python3")
+    }
 }
 
 /// Writes an executable fake stdio MCP server script configured by a JSON
@@ -40,11 +61,13 @@ pub fn write_fake_mcp_server(
 ) -> PathBuf {
     let py = find_python3();
     let script_path = dir.join(name);
+    let escaped_state =
+        serde_json::to_string(&state_file.to_string_lossy().as_ref())
+            .expect("escape state file path");
     let body = format!(
         "#!{}\n{}",
         py.display(),
-        FAKE_MCP_SERVER_PY
-            .replace("__STATE_FILE__", &state_file.display().to_string())
+        FAKE_MCP_SERVER_PY.replace("\"__STATE_FILE__\"", &escaped_state)
     );
     fs::write(&script_path, body).expect("write fake MCP script");
     #[cfg(unix)]
@@ -90,11 +113,35 @@ pub fn default_state() -> Value {
 
 /// Builds a [`ProxyConfig`] from CLI argument slices against `base_cwd` and
 /// `ambient_env`.
+///
+/// On Windows, when the command after `--` points to a generated fake MCP
+/// Python script (not ending in `.exe`), automatically prepends the native
+/// `python.exe` interpreter so PE-only launching exercises the same fixture.
 pub fn build_config(
     args: &[&str],
     base_cwd: &Path,
     ambient_env: &BTreeMap<String, String>,
 ) -> ProxyConfig {
+    #[cfg(windows)]
+    let owned_args: Vec<String> = {
+        let mut vec: Vec<String> =
+            args.iter().map(|s| (*s).to_string()).collect();
+        if let Some(sep_pos) = vec.iter().position(|a| a == "--")
+            && let Some(cmd) = vec.get(sep_pos + 1)
+            && !Path::new(cmd)
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && Path::new(cmd).is_file()
+        {
+            let py = find_python3().to_string_lossy().into_owned();
+            vec.insert(sep_pos + 1, py);
+        }
+        vec
+    };
+    #[cfg(windows)]
+    let cli = parse_cli_args(owned_args).expect("parse test CLI args");
+    #[cfg(not(windows))]
     let cli = parse_cli_args(args).expect("parse test CLI args");
     ProxyConfig::from_cli_with_context(cli, base_cwd, ambient_env)
         .expect("validate test ProxyConfig")
@@ -155,6 +202,18 @@ impl TestClient {
         bytes.push(b'\n');
         self.writer.write_all(&bytes).await.expect("write frame");
         self.writer.flush().await.expect("flush frame");
+    }
+
+    /// Sends one raw newline-delimited JSON line verbatim to proxy stdin (for
+    /// testing raw-frame duplicate JSON keys and escape sequences).
+    pub async fn send_raw(&mut self, raw_line: &str) {
+        let mut bytes = raw_line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.writer
+            .write_all(&bytes)
+            .await
+            .expect("write raw frame");
+        self.writer.flush().await.expect("flush raw frame");
     }
 
     /// Reads one JSON-RPC frame from proxy stdout under a generous timeout.
@@ -257,9 +316,14 @@ pub fn parse_tool_result(resp: &Value) -> (bool, Value) {
     (is_error, parsed)
 }
 
-/// Returns the ambient process environment as a `BTreeMap`.
+/// Returns the ambient process environment as a `BTreeMap` without panicking
+/// on non-UTF-8 entries.
 pub fn current_ambient_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    std::env::vars_os()
+        .filter_map(|(k, v)| {
+            Some((k.into_string().ok()?, v.into_string().ok()?))
+        })
+        .collect()
 }
 
 const FAKE_MCP_SERVER_PY: &str = r#"
@@ -269,6 +333,11 @@ import signal
 import subprocess
 import sys
 import time
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
 
 STATE_FILE = "__STATE_FILE__"
 
@@ -282,7 +351,7 @@ def load_state():
 state = load_state()
 mode = state.get("mode", "normal")
 
-if mode == "ignore_sigterm":
+if mode == "ignore_sigterm" and hasattr(signal, "SIGTERM") and os.name != "nt":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 pid_out = state.get("pidFile")
@@ -527,4 +596,7 @@ for raw in sys.stdin:
                 "echoParams": params,
             },
         })
+
+if mode == "ignore_stdin_eof":
+    time.sleep(30)
 "#;

@@ -25,10 +25,35 @@ fn make_executable(path: &Path, content: &[u8]) {
     fs::write(path, content).expect("write test executable");
 }
 
+#[cfg(windows)]
+fn write_minimal_pe(path: &Path) {
+    let mut bytes = vec![0u8; 128];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    let e_lfanew: u32 = 0x40;
+    bytes[60..64].copy_from_slice(&e_lfanew.to_le_bytes());
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    fs::write(path, bytes).expect("write minimal PE");
+}
+
 fn create_shebang_script(dir: &Path, name: &str) -> PathBuf {
-    let path = dir.join(name);
-    make_executable(&path, b"#!/bin/sh\nexit 0\n");
-    path
+    #[cfg(windows)]
+    {
+        let filename = if name.ends_with(".exe") {
+            name.to_string()
+        } else {
+            format!("{name}.exe")
+        };
+        let path = dir.join(filename);
+        write_minimal_pe(&path);
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        let path = dir.join(name);
+        make_executable(&path, b"#!/bin/sh\nexit 0\n");
+        path
+    }
 }
 
 fn ambient_with_path(dir: &Path) -> BTreeMap<String, String> {
@@ -191,6 +216,21 @@ fn pins_bare_command_from_operator_startup_path_and_rejects_headerless_text() {
             &ambient_with_path(&bin_dir),
         )
         .expect_err("headerless executable text must fail at startup");
+        assert!(matches!(text_err, RevolverError::InvalidExecutable { .. }));
+    }
+    #[cfg(windows)]
+    {
+        let bad_pe = bin_dir.join("headerless-text.exe");
+        make_executable(&bad_pe, b"echo should-not-run-via-cmd\r\n");
+        let text_cli =
+            parse_cli_args(["mcp-revolver", "--", "headerless-text"])
+                .expect("parse");
+        let text_err = ProxyConfig::from_cli_with_context(
+            text_cli,
+            tmp.path(),
+            &ambient_with_path(&bin_dir),
+        )
+        .expect_err("non-PE .exe must fail at startup");
         assert!(matches!(text_err, RevolverError::InvalidExecutable { .. }));
     }
 }

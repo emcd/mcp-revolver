@@ -250,8 +250,24 @@ async fn teardown_confirmation_is_sticky_after_unconfirmed_reap_probes() {
         let sigs_after_first = ops.signal_count();
         let probes_after_first = ops.probe_count();
         let reaps_after_first = ops.reap_count();
-        assert_eq!(sigs_after_first, 2);
-        assert_eq!(probes_after_first, 1);
+        #[cfg(unix)]
+        {
+            assert_eq!(sigs_after_first, 2);
+            assert_eq!(probes_after_first, 1);
+        }
+        #[cfg(windows)]
+        {
+            // Windows teardown never sends outbound GroupSignal::Term; only
+            // a single handle-anchored Kill is issued, followed by bounded
+            // read-only Job-empty polling on Present (or single failure on
+            // Uncertain).
+            assert_eq!(sigs_after_first, 1);
+            if matches!(probe, GroupProbeOutcome::Present) {
+                assert!(probes_after_first >= 1);
+            } else {
+                assert_eq!(probes_after_first, 1);
+            }
+        }
         assert_eq!(reaps_after_first, 1);
 
         // Repeated teardown MUST return the exact same Unconfirmed outcome,

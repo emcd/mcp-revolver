@@ -115,7 +115,7 @@ embedding details, see [documentation/usage.md](documentation/usage.md).
 | `--notify-list-changed <MODE>` | `auto` | Post-restart `notifications/*/list_changed` policy: `auto`, `always`, or `never`. |
 | `--log-level <LEVEL>` | `warn` | Diagnostic verbosity (`error`, `warn`, `info`, `debug`, `trace`) written strictly to `stderr`. |
 | `--log-file <PATH>` | none | Optional log file receiving diagnostics alongside `stderr`. |
-| `--shutdown-timeout-ms <MS>` | `5000` | Bounded teardown budget (`>= 100` ms; 40% graceful / 40% `SIGTERM` / 20% reserved reap). |
+| `--shutdown-timeout-ms <MS>` | `5000` | Bounded teardown budget (`>= 100` ms; 40/40/20 on Unix; up to 80% graceful `stdin`-close / 20% reserved Job confirmation on Windows). |
 | `--startup-timeout-ms <MS>` | `15000` | Bounded readiness handshake and paginated `tools/list` timeout (`>= 100` ms). |
 | `--build-timeout-ms <MS>` | `120000` | Bounded `--build-with` execution timeout (`>= 100` ms). |
 
@@ -136,9 +136,9 @@ whether to adopt an existing proxy or build a raw JSON-RPC relay in Rust.
 | **SEP-2575 `server/discover`** | Adaptive (`auto` / `passthrough` / `reject`) + legacy fallback | No (1.1.5) | No | No |
 | **Pre-restart builds** | Built-in `--build-with` (preserves live child on failure) | External | External | External |
 | **Runtime overrides** | Stateless `arguments` & `environment` (regex or allow) | Static launch | Static launch | Static launch |
-| **Process teardown** | Identity-anchored Unix process-group teardown | Child kill | Child kill | Supervised kill (`sitter_kill`) |
+| **Process teardown** | Identity-anchored Unix process-group & Windows Job Object teardown | Child kill | Child kill | Supervised kill (`sitter_kill`) |
 | **Extra modes** | Proxy-only | Proxy + `inspect` CLI | Proxy / watcher | Control tools (`sitter_status`, `sitter_child_stderr`) |
-| **Maintenance / fit** | Actively maintained; Linux & macOS (x86_64 & arm64) | Dormant since 1.1.5; breaks on newer MCP SDKs | Minimal 0.1.0 prototype | Active, but no `linux-arm64` binaries |
+| **Maintenance / fit** | Actively maintained; Linux, macOS & Windows (x86_64 & arm64) | Dormant since 1.1.5; breaks on newer MCP SDKs | Minimal 0.1.0 prototype | Active, but no `linux-arm64` binaries |
 
 If you want a one-shot CLI inspector (`reloaderoo inspect`) for legacy stdio
 servers, `reloaderoo` remains a handy reference. For day-to-day agentic MCP

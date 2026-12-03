@@ -8,4 +8,6 @@ mod integration {
     mod lifecycle_and_teardown;
     mod protocol_bridge;
     mod unconfirmed;
+    #[cfg(windows)]
+    mod windows_native;
 }

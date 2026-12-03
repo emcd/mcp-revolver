@@ -58,13 +58,16 @@ drops into any stdio MCP client configuration.
 
 When `--build-with <COMMAND>` is configured:
 
-1. `mcp-revolver` runs `<COMMAND>` via `/bin/sh -c` in `--cwd` using the
-   proxy's **ambient environment** (not the child's scrubbed environment),
-   with `stdin` redirected to `/dev/null`.
+1. `mcp-revolver` runs `<COMMAND>` via `/bin/sh -c` on Unix or pinned system
+   `cmd.exe /d /s /c` (resolved from `GetSystemDirectoryW` + `\cmd.exe`, never
+   runtime `PATH`) on Windows in `--cwd`, using the proxy's **native ambient
+   environment** unchanged (not the child's scrubbed environment), with `stdin`
+   redirected to `/dev/null` (Unix) or `NUL` (Windows).
 2. Combined build `stdout` and `stderr` are captured into a bounded **8 KiB
    tail** (never written to proxy `stdout`).
-3. The build runs in its own Unix process group under `--build-timeout-ms`
-   (default `120000` ms) and is cancellable on proxy shutdown.
+3. The build runs in its own Unix process group or private Win32 Job Object
+   under `--build-timeout-ms` (default `120000` ms) and is cancellable on proxy
+   shutdown.
 4. If the build exits non-zero or times out, the build process group is swept
    cleanly, the **existing live child remains untouched**, and `restart_server`
    returns `isError: true` with `build.exitCode`, `build.timedOut`, and
@@ -99,6 +102,15 @@ Both runtime `arguments` and runtime `environment` on `restart_server` are
     rejected unconditionally everywhere.
 - `--allow-arguments`: enables unconstrained runtime `arguments` (mutually
   exclusive with `--arguments-regex`).
+- **Windows primary executables & `argv` parser contract:** On Windows,
+  `<COMMAND>` must resolve to a native PE `.exe` binary (`.bat`, `.cmd`,
+  `.pif`, `.ps1`, `.vbs`, and `.js` wrappers are rejected; launch scripts via
+  their native interpreter `.exe`, e.g., `python.exe script.py` or
+  `node.exe dist\index.js`). Arguments are serialized directly to
+  `CreateProcessW` using standard Microsoft C/C++ runtime (UCRT/MSVC) /
+  `CommandLineToArgvW` quoting rules (the supported `argv` parser contract on
+  Windows, used by Rust, Python, Node.js, Go, .NET, and C/C++). Wrapped
+  executables are assumed to reside in operator-trusted directories.
 
 ### Environment Policy (Cistella-Style Composition)
 
@@ -114,15 +126,37 @@ assignments, and runtime overrides:
 2. **Startup baseline assignments (`--assign-envvar NAME=VALUE`):**
    - Overlaid onto the child base on initial launch and every restart.
    - Validated at startup (POSIX env-name grammar; no NUL or non-tab ASCII
-     control characters; no duplicates or collisions with `--inherit-envvar`).
+     control characters; no duplicate `--inherit-envvar`, duplicate
+     `--assign-envvar`, or `--inherit-envvar`/`--assign-envvar` collisions,
+     compared case-sensitively on Unix and UTF-16 ordinal case-insensitively on
+     Windows).
    - Not constrained by `--envvar-regex`.
 3. **Runtime overrides (`environment` object on `restart_server`):**
    - Enabled only by mutually exclusive `--envvar-regex <PATTERN>` or
      `--allow-envvar-assignment`.
    - Maps variable names to string values (set/override) or `null`
      (remove/unset for that launch only).
+   - Duplicate-aware raw-frame intake refuses repeated identical JSON keys
+     (including after JSON escape decoding) and ambiguous enclosing fields on
+     all platforms, and refuses equivalent-case runtime keys (`set/set`,
+     `set/null`, `null/null`) on Windows, leaving the live child untouched.
    - Runtime `PATH` overrides can never retarget the primary executable, which
      is resolved and pinned once at startup from operator inputs.
+4. **Windows environment notes:**
+   - The native ambient environment is captured directly as ordered UTF-16
+     (`GetEnvironmentStringsW`), preserving Unicode variable names, unpaired
+     surrogates, and `=X:` drive-cwd pseudo-variables without UTF-8 conversion.
+   - When using `--clear-environment` on Windows, most native binaries (and
+     WinSock/Python/Node) require `--inherit-envvar SystemRoot` (and often
+     `TEMP`/`PATHEXT`).
+   - **Spelling-based `--envvar-regex` policy warning:** On Windows, the OS
+     environment namespace is case-insensitive (`CompareStringOrdinal`), while
+     `--envvar-regex` matches the caller-submitted JSON key **spelling**
+     verbatim. Do **not** rely on letter case to exclude sensitive Windows
+     variables (for example, `^[a-z_]+$` would admit `"path"` and mutate
+     Windows `PATH`/`Path`). Restrictions protecting an OS variable must cover
+     all equivalent spellings — prefer explicit name-prefix allowlists (e.g.,
+     `^APP_.*$`, or `(?i)^APP_.*$` when accepting case variants).
 
 Example combining hermetic child env with constrained runtime overrides:
 
@@ -257,6 +291,39 @@ group (`pgid == leader_pid`):
   process group and require outer container/cgroup confinement (for example
   [cistella](https://github.com/emcd/cistella)).
 
+### Windows Job Object Teardown & Event-Specific Shutdown Guarantees
+
+On Windows (Windows 10 / 11 / Server 2019+, `x86_64` and `arm64`), every child
+server and `--build-with` process runs inside its own **private,
+non-inheritable Win32 Job Object** (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, no
+breakaway flags, never exposed or placed in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`)
+atomically associated at creation via `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+alongside stdio-only `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` and peer-verified,
+user-SID-DACL-protected IOCP named pipes (`D:P(A;;GA;;;<user-sid>)`):
+
+- **Fail-closed enclosing Job refusal:** If the proxy runs inside an
+  incompatible enclosing Job Object or attribute-list creation fails, launch
+  fails closed with a typed spawn refusal and zero uncontained fallback.
+- **Handle-only teardown (zero outbound `GenerateConsoleCtrlEvent`):** Within
+  `--shutdown-timeout-ms`, Windows closes child `stdin` and waits up to 80%
+  without emitting numeric console-group signals, then calls
+  `TerminateJobObject` once via the private Job handle and polls read-only
+  `QueryInformationJobObject` (`ActiveProcesses == 0`) within the reserved 20%
+  (+ unused remainder) confirmation window, latching terminal
+  `TeardownUnconfirmed` (exit `124`) if active processes remain at deadline.
+- **Event-specific shutdown guarantees:** Inbound upstream `stdin` EOF,
+  `Ctrl-C`, and `Ctrl-Break` execute full bounded teardown, outbound drain,
+  and deterministic `0`/`124` exit codes. OS-forced `CTRL_CLOSE_EVENT` and
+  `CTRL_SHUTDOWN_EVENT` trigger best-effort early shutdown backed by
+  asynchronous kernel `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on close of the
+  proxy's last private Job handle (no claim of synchronous exit completion,
+  graceful drain, or exit-`124` reporting under OS-forced termination).
+- **Authority & trust scope:** Job ownership is lifecycle management, not a
+  same-user security sandbox. Kill-on-close applies strictly to Job-contained
+  members when the last Job handle closes (assuming no external actor with
+  privilege over the proxy duplicates that handle), and does not govern work
+  delegated to external processes or Windows services outside the Job.
+
 ### Crash Survival
 
 If the child exits unexpectedly mid-session, `mcp-revolver` drains any complete
@@ -280,7 +347,7 @@ recover explicitly via `restart_server`.
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Clean termination (upstream `stdin` EOF or `SIGINT`/`SIGTERM`/`SIGHUP` with confirmed teardown and drained `stdout`). |
+| `0` | Clean termination (upstream `stdin` EOF, Unix `SIGINT`/`SIGTERM`/`SIGHUP`, or Windows inbound `Ctrl-C`/`Ctrl-Break` with confirmed teardown and drained `stdout`). |
 | `1` | Runtime error (for example an oversized upstream `stdin` frame or async runtime initialization failure). |
 | `2` | Startup configuration/validation failure (bad flags, missing `-- <command>`, invalid regex, missing `--cwd`, or `SIGCHLD` setup failure). |
 | `124` | Terminal `TeardownUnconfirmed` latched for a child or build group, or upstream `stdout` drain stalled past `--shutdown-timeout-ms`. |
@@ -306,3 +373,26 @@ startup automatically. If you embed the `mcp_revolver` library crate directly
    without `pipe2(O_CLOEXEC)`, avoid concurrent unrelated host process creation
    that can inherit file descriptors (including `fork()` and host spawn APIs)
    while library spawns are in flight.
+
+If you embed the `mcp_revolver` library crate directly on **Windows**:
+
+1. **Handle-inheritance window:** `mcp-revolver` keeps all child and build
+   stdio handles non-inheritable through peer-PID verification and holds a
+   crate-internal lock continuously from `SetHandleInformation(HANDLE_FLAG_INHERIT)`
+   through `CreateProcessW` (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) and closing
+   every parent copy on both success and error paths. However, a crate-internal
+   lock cannot prevent unrelated host code in the same process from racing a
+   raw `CreateProcessW(..., bInheritHandles = TRUE)` call *without* an
+   attribute list during that brief window; avoid such concurrent unguarded
+   inheritable spawns while library spawns are in flight.
+2. **Cooperative shutdown vs. abrupt future drop:** Inside `ProxySession`,
+   spawns and rollbacks are driven cooperatively via `shutdown_rx` to a
+   deterministic `Confirmed` or `TeardownUnconfirmed` (`exit 124`) outcome. If
+   a direct library caller abruptly drops an in-flight `spawn_child_process`
+   future, `ManagedGroupHandle::drop` issues state-gated `TerminateJobObject`
+   and closes the private Job handle (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`),
+   without awaiting or returning a confirmation verdict.
+3. **Private Job-handle trust scope:** Job kill-on-close governs Job-contained
+   members on last-handle close (lifecycle management, not a same-user security
+   sandbox; assumes no external privileged actor duplicates the proxy's private
+   Job handle and does not cover work delegated to external Windows services).

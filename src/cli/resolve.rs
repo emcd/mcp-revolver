@@ -59,6 +59,16 @@ pub(super) fn resolve_primary_executable(
         });
     }
     let raw_path = Path::new(command);
+    #[cfg(windows)]
+    if is_ambiguous_windows_relative_path(command) {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: "ambiguous Windows drive-relative or root-relative \
+                     executable path; supply a strictly absolute path \
+                     (for example C:\\dir\\app.exe) or a cwd-relative path"
+                .to_string(),
+        });
+    }
     let has_separator = command.contains('/')
         || (cfg!(windows)
             && (command.contains('\\') || has_windows_drive_prefix(command)));
@@ -72,6 +82,15 @@ pub(super) fn resolve_primary_executable(
     } else {
         search_in_startup_path(command, cwd, startup_path)?
     };
+    if !candidate.is_absolute() {
+        return Err(RevolverError::InvalidExecutable {
+            command: command.to_string(),
+            reason: format!(
+                "resolved executable '{}' is not strictly absolute",
+                candidate.display()
+            ),
+        });
+    }
     verify_executable_file(command, &candidate)?;
     Ok(candidate)
 }
@@ -79,6 +98,57 @@ pub(super) fn resolve_primary_executable(
 fn has_windows_drive_prefix(command: &str) -> bool {
     let bytes = command.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Reports whether `raw` is an ambiguous Windows drive-relative (`C:app.exe`)
+/// or drive-less root-relative (`\dir\app.exe`, `/dir/app.exe`) path that
+/// depends on per-drive or current-drive ambient state rather than being
+/// strictly absolute or strictly cwd-relative.
+#[must_use]
+pub fn is_ambiguous_windows_relative_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if has_windows_drive_prefix(raw) {
+        return !matches!(bytes.get(2), Some(b'\\' | b'/'));
+    }
+    if matches!(bytes.first(), Some(b'\\' | b'/')) {
+        // UNC / verbatim / device paths begin with two separators (\\ or //).
+        return !matches!(bytes.get(1), Some(b'\\' | b'/'));
+    }
+    false
+}
+
+/// Reports whether `raw` represents a strictly absolute Windows path
+/// (drive-anchored `C:\...` / `C:/...` or UNC/verbatim `\\server\share...`).
+#[must_use]
+pub fn is_strictly_absolute_windows_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if has_windows_drive_prefix(raw) {
+        return matches!(bytes.get(2), Some(b'\\' | b'/'));
+    }
+    if bytes.len() > 2
+        && matches!(bytes[0], b'\\' | b'/')
+        && matches!(bytes[1], b'\\' | b'/')
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_ambiguous_windows_path_entry(path: &Path) -> bool {
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_prefix = false;
+    let mut has_root = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => has_prefix = true,
+            Component::RootDir => has_root = true,
+            _ => {},
+        }
+    }
+    has_prefix != has_root
 }
 
 /// Validates and normalizes a bare Windows `<command>` name into the single
@@ -132,6 +202,10 @@ fn search_in_startup_path(
         });
     };
     for dir in env::split_paths(path_var) {
+        #[cfg(windows)]
+        if is_ambiguous_windows_path_entry(&dir) {
+            continue;
+        }
         let base = if dir.as_os_str().is_empty() {
             cwd.to_path_buf()
         } else if dir.is_absolute() {
@@ -140,7 +214,7 @@ fn search_in_startup_path(
             cwd.join(dir)
         };
         let candidate = normalize_absolute_path(&base.join(&probe_name));
-        if is_executable_regular_file(&candidate) {
+        if candidate.is_absolute() && is_executable_regular_file(&candidate) {
             return Ok(candidate);
         }
     }

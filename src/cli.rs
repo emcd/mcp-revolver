@@ -21,10 +21,11 @@ use self::policy::{
     build_arguments_policy, build_environment_policy,
     parse_startup_environment,
 };
-use self::resolve::{resolve_primary_executable, resolve_working_directory};
 pub use self::resolve::{
+    is_ambiguous_windows_relative_path, is_strictly_absolute_windows_path,
     resolve_windows_bare_candidate_name, verify_windows_pe_file,
 };
+use self::resolve::{resolve_primary_executable, resolve_working_directory};
 #[cfg(windows)]
 pub use self::windows_env::capture_native_windows_env;
 pub use self::windows_env::{

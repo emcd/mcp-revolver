@@ -8,7 +8,8 @@ use std::path::Path;
 
 use mcp_revolver::cli::{
     ProxyConfig, build_windows_command_line,
-    compare_utf16_ordinal_ignore_case, parse_cli_args,
+    compare_utf16_ordinal_ignore_case, is_ambiguous_windows_relative_path,
+    is_strictly_absolute_windows_path, parse_cli_args,
     parse_windows_env_block_utf16, quote_windows_arg,
     resolve_windows_bare_candidate_name, serialize_windows_env_block_utf16,
     str_to_utf16, validate_windows_startup_environment,
@@ -138,6 +139,42 @@ fn verifies_windows_pe_files_and_rejects_scripts_and_non_pe() {
         resolve_windows_bare_candidate_name("python.EXE").expect("exe name"),
         "python.EXE"
     );
+
+    // Drive-relative and drive-less root-relative Windows paths are ambiguous
+    // and never strictly absolute.
+    for ambiguous in [
+        "C:backend.exe",
+        "c:sub\\backend.exe",
+        "C:",
+        "\\bin\\backend.exe",
+        "/bin/backend.exe",
+    ] {
+        assert!(
+            is_ambiguous_windows_relative_path(ambiguous),
+            "{ambiguous} must be classified as ambiguous Windows relative"
+        );
+        assert!(
+            !is_strictly_absolute_windows_path(ambiguous),
+            "{ambiguous} must not be classified as strictly absolute"
+        );
+    }
+    for strict_abs in [
+        r"C:\bin\backend.exe",
+        "C:/bin/backend.exe",
+        r"\\?\C:\bin\backend.exe",
+        r"\\server\share\backend.exe",
+    ] {
+        assert!(
+            !is_ambiguous_windows_relative_path(strict_abs),
+            "{strict_abs} must not be classified as ambiguous"
+        );
+        assert!(
+            is_strictly_absolute_windows_path(strict_abs),
+            "{strict_abs} must be classified as strictly absolute"
+        );
+    }
+    assert!(!is_ambiguous_windows_relative_path(r".\backend.exe"));
+    assert!(!is_strictly_absolute_windows_path(r".\backend.exe"));
 }
 
 #[test]

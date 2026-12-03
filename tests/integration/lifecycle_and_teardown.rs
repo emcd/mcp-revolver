@@ -3,6 +3,7 @@
 //! hung replacement recovery, resource bounds, and real process-group cleanup.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -146,11 +147,15 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
     let ambient = current_ambient_env();
 
     // 1. Failing build preserves live child PID.
+    #[cfg(unix)]
+    let fail_build_cmd = "echo build-failed-msg >&2; exit 1";
+    #[cfg(windows)]
+    let fail_build_cmd = "echo build-failed-msg 1>&2 & exit /b 1";
     let cfg_fail = build_config(
         &[
             "mcp-revolver",
             "--build-with",
-            "echo build-failed-msg >&2; exit 1",
+            fail_build_cmd,
             "--shutdown-timeout-ms",
             "500",
             "--",
@@ -209,15 +214,20 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);
 
     // 2. Timed-out build preserves live child PID.
+    #[cfg(unix)]
+    let timeout_build_cmd = "sleep 10";
+    #[cfg(windows)]
+    let timeout_build_cmd = "ping -n 15 127.0.0.1 >nul";
+    let timeout_shutdown_ms = if cfg!(windows) { "1500" } else { "300" };
     let cfg_timeout = build_config(
         &[
             "mcp-revolver",
             "--build-with",
-            "sleep 10",
+            timeout_build_cmd,
             "--build-timeout-ms",
             "120",
             "--shutdown-timeout-ms",
-            "300",
+            timeout_shutdown_ms,
             "--",
             &script_str,
         ],
@@ -242,11 +252,15 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
     assert_eq!(client_to.close_eof().await, ProxyExitCode::OK);
 
     // 3. Passing build + concurrent overlapping restart_server rejection.
+    #[cfg(unix)]
+    let pass_build_cmd = "sleep 0.25 && echo build-ok";
+    #[cfg(windows)]
+    let pass_build_cmd = "ping -n 2 127.0.0.1 >nul && echo build-ok";
     let cfg_ok = build_config(
         &[
             "mcp-revolver",
             "--build-with",
-            "sleep 0.25 && echo build-ok",
+            pass_build_cmd,
             "--shutdown-timeout-ms",
             "500",
             "--",

@@ -2,6 +2,8 @@
 //! verifying `proxy` subcommand alias, `stdout` JSON-RPC purity, `--log-file`
 //! diagnostics, and clean `SIGTERM` termination.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::process::Stdio;
 use std::time::Duration;

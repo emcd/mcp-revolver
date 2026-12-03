@@ -1,24 +1,29 @@
 //! Unit tests for identity-anchored process-group teardown, no-fallback
 //! launch-time ENOEXEC rejection, and the `--build-with` runner.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 use mcp_revolver::build::{BUILD_OUTPUT_TAIL_BYTES, run_build_command};
 use mcp_revolver::error::RevolverError;
 #[cfg(unix)]
 use mcp_revolver::process::{
     ExecPipeOutcome, ExecStage, LaunchOps, read_exec_status_bounded,
-    resolve_launch_outcome, spawn_child_with_registrar,
+    resolve_launch_outcome, spawn_child_process, spawn_child_with_registrar,
 };
 use mcp_revolver::process::{
     GroupProbeOutcome, GroupSignal, ManagedGroupHandle, OwnershipState,
     PollExitOutcome, ProcessOps, ReapOutcome, TeardownOutcome,
-    finalize_spawned_or_teardown, spawn_child_process,
+    finalize_spawned_or_teardown,
 };
+#[cfg(unix)]
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::sync::watch;
 
 struct FakeProcessOps {
@@ -179,6 +184,9 @@ async fn terminal_reap_timeout_revokes_signal_authority_before_drop() {
         ));
         assert_eq!(handle.ownership_state(), OwnershipState::RetiredReapOnly);
         signals_after_teardown = ops.signal_count();
+        #[cfg(windows)]
+        assert_eq!(signals_after_teardown, 1); // Handle-only KILL while anchored.
+        #[cfg(not(windows))]
         assert_eq!(signals_after_teardown, 2); // TERM + KILL while anchored.
         assert_eq!(ops.probe_count(), 0);
     }
@@ -496,9 +504,13 @@ async fn post_spawn_setup_fault_unconfirmed_propagates_terminal_error() {
     // verify exactly the anchored TERM+KILL occurred before retirement and
     // zero extra signals were emitted by Drop.
     let sigs = ops.signals.lock().expect("signals");
+    #[cfg(windows)]
+    let expected_sigs = vec![(55001, GroupSignal::Kill)];
+    #[cfg(not(windows))]
+    let expected_sigs =
+        vec![(55001, GroupSignal::Term), (55001, GroupSignal::Kill)];
     assert_eq!(
-        *sigs,
-        vec![(55001, GroupSignal::Term), (55001, GroupSignal::Kill)],
+        *sigs, expected_sigs,
         "Drop after reap timeout must emit zero additional signals"
     );
 }

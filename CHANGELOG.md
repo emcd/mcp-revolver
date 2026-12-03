@@ -7,6 +7,42 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Native Windows support (`x86_64-pc-windows-msvc` and
+  `aarch64-pc-windows-msvc` on Windows 10 / 11 / Server 2019+) via private,
+  non-inheritable Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`),
+  atomic `PROC_THREAD_ATTRIBUTE_JOB_LIST` + stdio-only
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` creation (failing closed with typed spawn
+  refusal on incompatible enclosing Jobs or attribute-list errors),
+  handle-only teardown with bounded read-only `QueryInformationJobObject`
+  (`ActiveProcesses == 0`) confirmation, and DACL-protected
+  (`D:P(A;;GA;;;<user-sid>)`), peer-PID-verified IOCP named pipes.
+- Windows native PE `.exe` primary executable pinning (rejecting `.bat`,
+  `.cmd`, `.pif`, `.ps1`, `.vbs`, and `.js` wrappers) with diagnostic PE header
+  verification (`MZ` + `PE\0\0`) and standard MSVC / `CommandLineToArgvW`
+  command-line quoting.
+- Windows `--build-with` support via pinned system `cmd.exe`
+  (`GetSystemDirectoryW` + `\cmd.exe`, `/d /s /c`) in its own private Job
+  Object inheriting the proxy's native ambient environment unchanged.
+- Native ordered UTF-16 Windows ambient environment capture
+  (`GetEnvironmentStringsW`, preserving Unicode variable names, unpaired
+  surrogates, and `=X:` drive-cwd entries without UTF-8 conversion),
+  `CompareStringOrdinal`-based case-insensitive equivalence/sorting, and
+  event-specific Windows console shutdown handling (`Ctrl-C` / `Ctrl-Break`
+  graceful teardown; best-effort `CTRL_CLOSE_EVENT` / `CTRL_SHUTDOWN_EVENT`
+  early trigger backed by kernel `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+- Single-pass duplicate-aware JSON-RPC client frame intake refusing repeated
+  decoded JSON keys (including JSON escape equivalents and ambiguous enclosing
+  fields) and Windows equivalent-case runtime environment conflicts fail-closed
+  while leaving the live child untouched.
+
+### Changed
+
+- Startup CLI environment validation now also rejects duplicate
+  `--assign-envvar` names (case-sensitively on Unix and UTF-16 ordinal
+  case-insensitively on Windows).
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

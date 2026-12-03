@@ -3,8 +3,11 @@
 //! cycle refusal, runtime `arguments`/`environment` policies, startup `PATH`
 //! pinning, and launch-time `ENOEXEC` rejection.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use mcp_revolver::proxy::ProxyExitCode;
@@ -244,6 +247,7 @@ async fn in_generation_list_changed_invalidates_before_and_mid_scan() {
     assert_eq!(client_mid.close_eof().await, ProxyExitCode::OK);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stateless_arguments_environment_path_pinning_and_launch_enoexec() {
     let tmp = TempDir::new().expect("tempdir");
@@ -477,6 +481,101 @@ async fn stateless_arguments_environment_path_pinning_and_launch_enoexec() {
     assert!(
         !marker_file.exists(),
         "/bin/sh fallback MUST NOT execute headerless text file"
+    );
+
+    assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+}
+
+#[tokio::test]
+async fn raw_frame_duplicate_keys_rejected_preserving_live_child() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    write_state(&state_file, &default_state());
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+
+    let cfg = build_config(
+        &[
+            "mcp-revolver",
+            "--allow-envvar-assignment",
+            "--shutdown-timeout-ms",
+            "500",
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+    let mut client = TestClient::spawn(cfg, ambient);
+    let _ = client.initialize_stateful(1).await;
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "echo_info", "arguments": {} }
+        }))
+        .await;
+    let (_, info0_resp) = client.recv_until_id(&json!(2)).await;
+    let (_, info0) = parse_tool_result(&info0_resp);
+    let pid0 = info0["pid"].as_i64().expect("pid0");
+
+    // 1. Raw wire frame with repeated identical set + null key MUST fail
+    // closed without collapsing keys and leave the live child untouched.
+    client
+        .send_raw(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"restart_server","arguments":{"environment":{"APP_FLAG":"1","APP_FLAG":null}}}}"#,
+        )
+        .await;
+    let (_, dup_resp) = client.recv_until_id(&json!(3)).await;
+    let (is_err, dup_body) = parse_tool_result(&dup_resp);
+    assert!(is_err, "raw duplicate set/null key must be rejected");
+    assert_eq!(dup_body["phase"], "validation");
+    assert_eq!(dup_body["backend"]["running"], true);
+
+    // 2. JSON escape equivalent key ('\u0041PP_FLAG' == 'APP_FLAG') MUST fail
+    // closed and leave the live child untouched.
+    client
+        .send_raw(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"restart_server","arguments":{"environment":{"\u0041PP_FLAG":"1","APP_FLAG":null}}}}"#,
+        )
+        .await;
+    let (_, esc_resp) = client.recv_until_id(&json!(4)).await;
+    let (is_err, esc_body) = parse_tool_result(&esc_resp);
+    assert!(is_err, "JSON-escaped duplicate key must be rejected");
+    assert_eq!(esc_body["phase"], "validation");
+
+    // 3. Ambiguous enclosing 'environment' object MUST fail closed.
+    client
+        .send_raw(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"restart_server","arguments":{"environment":{"A":"1"},"environment":{"B":"2"}}}}"#,
+        )
+        .await;
+    let (_, enc_resp) = client.recv_until_id(&json!(5)).await;
+    let (is_err, enc_body) = parse_tool_result(&enc_resp);
+    assert!(
+        is_err,
+        "ambiguous duplicate enclosing object must be rejected"
+    );
+    assert_eq!(enc_body["phase"], "validation");
+
+    // Confirm the original live child PID is completely untouched.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "echo_info", "arguments": {} }
+        }))
+        .await;
+    let (_, info1_resp) = client.recv_until_id(&json!(6)).await;
+    let (_, info1) = parse_tool_result(&info1_resp);
+    assert_eq!(
+        info1["pid"].as_i64(),
+        Some(pid0),
+        "live child must remain untouched after raw duplicate key refusals"
     );
 
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);

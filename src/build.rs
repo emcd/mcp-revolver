@@ -66,14 +66,22 @@ impl BuildOutcome {
 
 /// Runs `--build-with` in `cwd` using `ambient_env` (never child-scrubbed env)
 /// under `build_timeout`, cancelling if `shutdown_rx` turns `true`, and always
-/// performing identity-anchored process-group cleanup under `shutdown_timeout`.
+/// performing identity-anchored process-group or Job Object cleanup under
+/// `shutdown_timeout`.
+///
+/// On Unix, runs `/bin/sh -c <command>` in its own process group. On Windows,
+/// runs pinned system `cmd.exe` (`GetSystemDirectoryW` + `\cmd.exe`,
+/// `/d /s /c`) inside its own private, non-inheritable, atomically associated
+/// Win32 Job Object (failing closed with zero uncontained fallback on
+/// enclosing-Job or attribute-list errors).
 ///
 /// # Host Preconditions
 ///
-/// On Unix, callers using this helper directly must uphold the same
-/// lifetime-wide `SIGCHLD`, exclusive-wait, and non-`pipe2` process-creation
-/// preconditions documented on
-/// [`spawn_child_process`](crate::process::spawn_child_process).
+/// Callers using this helper directly must uphold the platform-specific
+/// lifetime-wide host preconditions documented on
+/// [`spawn_child_process`](crate::process::spawn_child_process) (Unix
+/// `SIGCHLD`/exclusive-wait/non-`pipe2` invariants; Windows handle-inheritance
+/// window and private Job-handle trust scope).
 pub async fn run_build_command(
     command: &str,
     cwd: &Path,

@@ -20,6 +20,7 @@ license: Apache-2.0
 operating_systems:
 - linux
 - macos
+- windows
 project_name: mcp-revolver
 rust_version: '1.98'
 workspace_mode: none

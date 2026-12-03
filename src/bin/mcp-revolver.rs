@@ -1,6 +1,5 @@
 //! Thin CLI binary entrypoint for `mcp-revolver`.
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -129,6 +128,48 @@ async fn recv_signal(opt: &mut Option<tokio::signal::unix::Signal>) {
     }
 }
 
+#[cfg(windows)]
+async fn recv_ctrl_c(opt: &mut Option<tokio::signal::windows::CtrlC>) {
+    match opt {
+        Some(s) => {
+            let _ = s.recv().await;
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn recv_ctrl_break(opt: &mut Option<tokio::signal::windows::CtrlBreak>) {
+    match opt {
+        Some(s) => {
+            let _ = s.recv().await;
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn recv_ctrl_close(opt: &mut Option<tokio::signal::windows::CtrlClose>) {
+    match opt {
+        Some(s) => {
+            let _ = s.recv().await;
+        },
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(windows)]
+async fn recv_ctrl_shutdown(
+    opt: &mut Option<tokio::signal::windows::CtrlShutdown>,
+) {
+    match opt {
+        Some(s) => {
+            let _ = s.recv().await;
+        },
+        None => std::future::pending().await,
+    }
+}
+
 fn spawn_signal_listener(shutdown_tx: watch::Sender<bool>) {
     tokio::spawn(async move {
         let signal_name: &str;
@@ -146,7 +187,27 @@ fn spawn_signal_listener(shutdown_tx: watch::Sender<bool>) {
                 () = recv_signal(&mut sighup) => "SIGHUP",
             };
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows::{
+                ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown,
+            };
+
+            let mut sig_c = ctrl_c().ok();
+            let mut sig_break = ctrl_break().ok();
+            let mut sig_close = ctrl_close().ok();
+            let mut sig_shutdown = ctrl_shutdown().ok();
+
+            signal_name = tokio::select! {
+                () = recv_ctrl_c(&mut sig_c) => "Ctrl-C",
+                () = recv_ctrl_break(&mut sig_break) => "Ctrl-Break",
+                () = recv_ctrl_close(&mut sig_close) => "CTRL_CLOSE_EVENT",
+                () = recv_ctrl_shutdown(&mut sig_shutdown) => {
+                    "CTRL_SHUTDOWN_EVENT"
+                }
+            };
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if tokio::signal::ctrl_c().await.is_ok() {
                 signal_name = "Ctrl-C";
@@ -206,12 +267,17 @@ fn main() -> ExitCode {
         },
     };
 
-    let ambient_env: BTreeMap<String, String> = env::vars().collect();
+    let session = match ProxySession::from_process_env(config) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("mcp-revolver: failed to capture environment: {err}");
+            return ExitCode::from(2);
+        },
+    };
     let exit_code = runtime.block_on(async move {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         spawn_signal_listener(shutdown_tx);
 
-        let session = ProxySession::new(config, ambient_env);
         let stdin = BufReader::new(tokio::io::stdin());
         let stdout = tokio::io::stdout();
         session.run(stdin, stdout, shutdown_rx).await

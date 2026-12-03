@@ -6,10 +6,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 
-use crate::process::{PollExitOutcome, TeardownOutcome};
+use crate::process::{
+    ManagedGroupHandle, PollExitOutcome, SystemProcessOps, TeardownOutcome,
+};
 
 /// Maximum captured build output tail in bytes (8 KiB).
 pub const BUILD_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -82,17 +84,45 @@ pub async fn run_build_command(
 ) -> BuildOutcome {
     #[cfg(unix)]
     {
-        run_unix_build(
+        let spawned = crate::process::spawn_build_shell(
             command,
             cwd,
             ambient_env,
+            shutdown_timeout,
+        )
+        .await;
+        run_spawned_build(
+            spawned,
             build_timeout,
             shutdown_timeout,
             shutdown_rx,
         )
         .await
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let env_utf16: Vec<(Vec<u16>, Vec<u16>)> = ambient_env
+            .iter()
+            .map(|(k, v)| {
+                (crate::cli::str_to_utf16(k), crate::cli::str_to_utf16(v))
+            })
+            .collect();
+        let spawned = crate::process::spawn_build_shell(
+            command,
+            cwd,
+            crate::process::WindowsEnvPlan::ExplicitUtf16(&env_utf16),
+            shutdown_timeout,
+        )
+        .await;
+        run_spawned_build(
+            spawned,
+            build_timeout,
+            shutdown_timeout,
+            shutdown_rx,
+        )
+        .await
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (
             command,
@@ -107,7 +137,7 @@ pub async fn run_build_command(
             exit_code: 1,
             timed_out: false,
             cancelled: false,
-            output_tail: "build runner is only supported on Unix in 0.1"
+            output_tail: "build runner is only supported on Unix and Windows"
                 .to_string(),
             teardown_unconfirmed_pgid: None,
             teardown_reason: None,
@@ -115,52 +145,67 @@ pub async fn run_build_command(
     }
 }
 
-#[cfg(unix)]
-async fn run_unix_build(
+/// Runs `--build-with` on Windows inheriting the proxy's native ambient
+/// environment unchanged (`lpEnvironment = NULL`) in its own private,
+/// non-inheritable, atomically associated Job Object.
+#[cfg(windows)]
+pub async fn run_build_command_native_ambient(
     command: &str,
     cwd: &Path,
-    ambient_env: &BTreeMap<String, String>,
     build_timeout: Duration,
     shutdown_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> BuildOutcome {
-    let (mut handle, mut output_pipe) =
-        match crate::process::spawn_build_shell(
-            command,
-            cwd,
-            ambient_env,
-            shutdown_timeout,
-        )
+    let spawned = crate::process::spawn_build_shell(
+        command,
+        cwd,
+        crate::process::WindowsEnvPlan::InheritAmbient,
+        shutdown_timeout,
+    )
+    .await;
+    run_spawned_build(spawned, build_timeout, shutdown_timeout, shutdown_rx)
         .await
-        {
-            Ok(pair) => pair,
-            Err(crate::error::RevolverError::TeardownUnconfirmed {
-                pgid,
-                reason,
-                ..
-            }) => {
-                return BuildOutcome {
-                    ran: true,
-                    exit_code: 124,
-                    timed_out: false,
-                    cancelled: false,
-                    output_tail: reason.clone(),
-                    teardown_unconfirmed_pgid: Some(pgid),
-                    teardown_reason: Some(reason),
-                };
-            },
-            Err(err) => {
-                return BuildOutcome {
-                    ran: true,
-                    exit_code: 1,
-                    timed_out: false,
-                    cancelled: false,
-                    output_tail: err.to_string(),
-                    teardown_unconfirmed_pgid: None,
-                    teardown_reason: None,
-                };
-            },
-        };
+}
+
+#[cfg(any(unix, windows))]
+async fn run_spawned_build<R>(
+    spawned: crate::error::Result<(ManagedGroupHandle<SystemProcessOps>, R)>,
+    build_timeout: Duration,
+    shutdown_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> BuildOutcome
+where
+    R: AsyncRead + Unpin,
+{
+    let (mut handle, mut output_pipe) = match spawned {
+        Ok(pair) => pair,
+        Err(crate::error::RevolverError::TeardownUnconfirmed {
+            pgid,
+            reason,
+            ..
+        }) => {
+            return BuildOutcome {
+                ran: true,
+                exit_code: 124,
+                timed_out: false,
+                cancelled: false,
+                output_tail: reason.clone(),
+                teardown_unconfirmed_pgid: Some(pgid),
+                teardown_reason: Some(reason),
+            };
+        },
+        Err(err) => {
+            return BuildOutcome {
+                ran: true,
+                exit_code: 1,
+                timed_out: false,
+                cancelled: false,
+                output_tail: err.to_string(),
+                teardown_unconfirmed_pgid: None,
+                teardown_reason: None,
+            };
+        },
+    };
 
     let mut ring = VecDeque::<u8>::with_capacity(BUILD_OUTPUT_TAIL_BYTES);
     let mut chunk = [0u8; 4096];

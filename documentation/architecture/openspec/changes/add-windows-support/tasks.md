@@ -18,8 +18,8 @@
 
 ## 4. Windows Build Runner & Event-Specific Console Shutdown
 
-- [ ] 4.1 Implement Windows `spawn_build_shell` and `run_build_command` in `src/build.rs` using pinned system `cmd.exe` (`GetSystemDirectoryW` + `\cmd.exe`, `/d /s /c`) inside its own private non-inheritable atomically associated Job Object (typed refusal on enclosing-Job / attribute-list failure, no uncontained fallback) inheriting the proxy's native ambient environment unchanged (`lpEnvironment = NULL`), with `NUL` `stdin`, merged peer-verified async output pipe under `INHERIT_SPAWN_LOCK`, bounded 8 KiB tail, timeout, and shutdown cancellation.
-- [ ] 4.2 Implement event-specific Windows shutdown handling in `src/bin/mcp-revolver.rs`: full bounded teardown and `0`/`124` exit-code guarantees on inbound upstream `stdin` EOF, `Ctrl-C`, and `Ctrl-Break`, plus best-effort early shutdown triggers on `ctrl_close` / `ctrl_shutdown` backed by asynchronous kernel `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (with no claim of synchronous completion or status reporting).
+- [x] 4.1 Implement Windows `spawn_build_shell` and `run_build_command` in `src/build.rs` using pinned system `cmd.exe` (`GetSystemDirectoryW` + `\cmd.exe`, `/d /s /c`) inside its own private non-inheritable atomically associated Job Object (typed refusal on enclosing-Job / attribute-list failure, no uncontained fallback) inheriting the proxy's native ambient environment unchanged (`lpEnvironment = NULL`), with `NUL` `stdin`, merged peer-verified async output pipe under `INHERIT_SPAWN_LOCK`, bounded 8 KiB tail, timeout, and shutdown cancellation.
+- [x] 4.2 Implement event-specific Windows shutdown handling in `src/bin/mcp-revolver.rs`: full bounded teardown and `0`/`124` exit-code guarantees on inbound upstream `stdin` EOF, `Ctrl-C`, and `Ctrl-Break`, plus best-effort early shutdown triggers on `ctrl_close` / `ctrl_shutdown` backed by asynchronous kernel `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (with no claim of synchronous completion or status reporting).
 
 ## 5. Tests, Documentation & CI Matrix
 

@@ -69,6 +69,56 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 },
             };
 
+        #[cfg(windows)]
+        let resolved_env_utf16: Option<Vec<(Vec<u16>, Vec<u16>)>> =
+            if let Some(ref native_env) = self.native_windows_ambient {
+                let runtime_entries: Option<Vec<(String, Option<String>)>> =
+                    input.environment.as_ref().map(|m| {
+                        m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    });
+                match self.config.resolve_windows_environment_utf16(
+                    native_env,
+                    runtime_entries.as_deref(),
+                ) {
+                    Ok(env) => Some(env),
+                    Err(err) => {
+                        let resp = self.failure_response(
+                            id,
+                            "validation",
+                            &err.to_string(),
+                            None,
+                        );
+                        let _ = self.send_upstream(&resp).await;
+                        return;
+                    },
+                }
+            } else {
+                None
+            };
+
+        #[cfg(windows)]
+        let resolved_env = if resolved_env_utf16.is_none() {
+            match self.config.resolve_environment(
+                &self.ambient_env,
+                input.environment.as_ref(),
+            ) {
+                Ok(env) => Some(env),
+                Err(err) => {
+                    let resp = self.failure_response(
+                        id,
+                        "validation",
+                        &err.to_string(),
+                        None,
+                    );
+                    let _ = self.send_upstream(&resp).await;
+                    return;
+                },
+            }
+        } else {
+            None
+        };
+
+        #[cfg(not(windows))]
         let resolved_env = match self
             .config
             .resolve_environment(&self.ambient_env, input.environment.as_ref())
@@ -190,7 +240,30 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
 
         // Step 3: Spawn replacement child using pinned absolute executable.
-        let process = match self
+        #[cfg(windows)]
+        let spawn_result = if let Some(ref env_utf16) = resolved_env_utf16 {
+            self.runtime
+                .spawn_child_utf16(
+                    &self.config.resolved_command,
+                    &resolved_args,
+                    &self.config.cwd,
+                    env_utf16,
+                    self.config.shutdown_timeout,
+                )
+                .await
+        } else {
+            self.runtime
+                .spawn_child(
+                    &self.config.resolved_command,
+                    &resolved_args,
+                    &self.config.cwd,
+                    resolved_env.as_ref().expect("resolved_env present"),
+                    self.config.shutdown_timeout,
+                )
+                .await
+        };
+        #[cfg(not(windows))]
+        let spawn_result = self
             .runtime
             .spawn_child(
                 &self.config.resolved_command,
@@ -199,8 +272,9 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 &resolved_env,
                 self.config.shutdown_timeout,
             )
-            .await
-        {
+            .await;
+
+        let process = match spawn_result {
             Ok(p) => p,
             Err(crate::error::RevolverError::TeardownUnconfirmed {
                 pgid,
@@ -430,11 +504,26 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         let runtime = self.runtime.clone();
         let cwd = self.config.cwd.clone();
         let ambient_env = self.ambient_env.clone();
+        #[cfg(windows)]
+        let use_native_ambient = self.native_windows_ambient.is_some();
         let build_timeout = self.config.build_timeout;
         let shutdown_timeout = self.config.shutdown_timeout;
         let cmd = command.to_string();
 
         let mut build_fut = Box::pin(async move {
+            #[cfg(windows)]
+            if use_native_ambient {
+                return runtime
+                    .run_build_native(
+                        &cmd,
+                        &cwd,
+                        &ambient_env,
+                        build_timeout,
+                        shutdown_timeout,
+                        &mut build_shutdown_rx,
+                    )
+                    .await;
+            }
             runtime
                 .run_build(
                     &cmd,

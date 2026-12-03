@@ -514,3 +514,140 @@ async fn windows_launch_time_non_pe_replacement_rejected_without_cmd_fallback()
         "cmd.exe fallback MUST NOT execute non-PE .exe contents"
     );
 }
+
+#[tokio::test]
+async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AllocConsole() -> i32;
+        fn GenerateConsoleCtrlEvent(
+            dw_ctrl_event: u32,
+            dw_process_group_id: u32,
+        ) -> i32;
+    }
+
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    // Ensure a console exists in headless Windows runners (no-op if one is
+    // already attached; existing redirected stdio pipes remain untouched).
+    let _ = unsafe { AllocConsole() };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    write_state(&state_file, &default_state());
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp.py", &state_file);
+    let py = find_python3();
+    let log_file = tmp.path().join("ctrl_break.log");
+    let bin = env!("CARGO_BIN_EXE_mcp-revolver");
+
+    let mut proxy = Command::new(bin)
+        .arg("--log-level")
+        .arg("info")
+        .arg("--log-file")
+        .arg(&log_file)
+        .arg("--shutdown-timeout-ms")
+        .arg("500")
+        .arg("--")
+        .arg(&py)
+        .arg(&script)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp-revolver.exe in new console group");
+
+    let proxy_pid = proxy.id().expect("proxy pid");
+    let mut stdin = proxy.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(proxy.stdout.take().expect("stdout"));
+
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "ctrl-break-test", "version": "0.1" }
+        }
+    });
+    let mut bytes = serde_json::to_vec(&init).expect("encode");
+    bytes.push(b'\n');
+    stdin.write_all(&bytes).await.expect("write init");
+    stdin.flush().await.expect("flush init");
+
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("init reply timeout")
+        .expect("read init");
+    let init_resp: Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(init_resp["id"], 1);
+
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let mut notif_bytes = serde_json::to_vec(&notif).expect("encode");
+    notif_bytes.push(b'\n');
+    stdin.write_all(&notif_bytes).await.expect("write notif");
+
+    let echo = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "echo_info", "arguments": {} }
+    });
+    let mut echo_bytes = serde_json::to_vec(&echo).expect("encode");
+    echo_bytes.push(b'\n');
+    stdin.write_all(&echo_bytes).await.expect("write echo");
+    stdin.flush().await.expect("flush echo");
+
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("echo reply timeout")
+        .expect("read echo");
+    let echo_resp: Value = serde_json::from_str(&line).expect("json");
+    let (_, echo_body) = parse_tool_result(&echo_resp);
+    let child_pid = echo_body["pid"].as_u64().expect("child pid") as u32;
+    let child_handle = open_process_sync(child_pid);
+
+    // Deliver inbound CTRL_BREAK_EVENT strictly to proxy_pid's console process
+    // group while keeping upstream stdin OPEN so EOF cannot mask Ctrl-Break.
+    let sent =
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, proxy_pid) };
+    assert_ne!(
+        sent,
+        0,
+        "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, proxy_pid) failed: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let status = tokio::time::timeout(Duration::from_secs(10), proxy.wait())
+        .await
+        .expect(
+            "binary must exit promptly on inbound Ctrl-Break with stdin open",
+        )
+        .expect("wait");
+    drop(stdin);
+
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected clean exit 0 on inbound Ctrl-Break"
+    );
+    if let Some(ch) = child_handle {
+        let exited = unsafe {
+            WaitForSingleObject(ch.as_raw_handle(), 3000) == WAIT_OBJECT_0
+        };
+        assert!(exited, "wrapped child must exit on inbound Ctrl-Break");
+    }
+    let log_text = fs::read_to_string(&log_file).expect("read log file");
+    assert!(
+        log_text.contains("Ctrl-Break"),
+        "expected Ctrl-Break shutdown log entry, got: {log_text}"
+    );
+}

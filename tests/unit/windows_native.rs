@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use mcp_revolver::build::run_build_command;
 use mcp_revolver::cli::{
-    capture_native_windows_env, find_utf16_env_value, str_to_utf16,
+    ProxyConfig, capture_native_windows_env, find_utf16_env_value,
+    parse_cli_args, str_to_utf16,
 };
 use mcp_revolver::error::RevolverError;
 use mcp_revolver::process::{
@@ -434,4 +435,145 @@ async fn native_utf16_child_spawn_preserves_unicode_and_drive_entries() {
         child.teardown(Duration::from_secs(2)).await,
         TeardownOutcome::Confirmed { .. }
     ));
+}
+
+fn write_minimal_pe(path: &Path) {
+    let mut bytes = vec![0u8; 128];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    let e_lfanew: u32 = 0x40;
+    bytes[60..64].copy_from_slice(&e_lfanew.to_le_bytes());
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    fs::write(path, bytes).expect("write minimal PE");
+}
+
+#[tokio::test]
+async fn windows_drive_relative_paths_rejected_at_startup_and_direct_launch() {
+    use std::path::Component;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let exe_path = tmp.path().join("pinned-demo.exe");
+    write_minimal_pe(&exe_path);
+
+    let drive_letter = tmp
+        .path()
+        .components()
+        .find_map(|c| match c {
+            Component::Prefix(p) => p
+                .as_os_str()
+                .to_str()
+                .map(|s| s.trim_start_matches(r"\\?\")),
+            _ => None,
+        })
+        .and_then(|s| s.chars().next())
+        .unwrap_or('C');
+
+    let drive_relative_direct = format!("{drive_letter}:pinned-demo.exe");
+    let cli_drive_rel =
+        parse_cli_args(["mcp-revolver", "--", &drive_relative_direct])
+            .expect("parse");
+    let err_drive_rel = ProxyConfig::from_cli_with_context(
+        cli_drive_rel,
+        tmp.path(),
+        &BTreeMap::new(),
+    )
+    .expect_err("drive-relative direct executable must be rejected");
+    assert!(matches!(
+        err_drive_rel,
+        RevolverError::InvalidExecutable { .. }
+    ));
+
+    let root_relative = r"\pinned-demo.exe";
+    let cli_root_rel =
+        parse_cli_args(["mcp-revolver", "--", root_relative]).expect("parse");
+    let err_root_rel = ProxyConfig::from_cli_with_context(
+        cli_root_rel,
+        tmp.path(),
+        &BTreeMap::new(),
+    )
+    .expect_err("drive-less root-relative executable must be rejected");
+    assert!(matches!(
+        err_root_rel,
+        RevolverError::InvalidExecutable { .. }
+    ));
+
+    // Startup PATH containing only a drive-relative directory must never pin
+    // a drive-relative executable.
+    let mut bad_path_env = BTreeMap::new();
+    bad_path_env.insert("PATH".to_string(), format!("{drive_letter}:relbin"));
+    let cli_bad_path =
+        parse_cli_args(["mcp-revolver", "--", "pinned-demo"]).expect("parse");
+    let err_bad_path = ProxyConfig::from_cli_with_context(
+        cli_bad_path,
+        tmp.path(),
+        &bad_path_env,
+    )
+    .expect_err("drive-relative PATH entry must not pin an executable");
+    assert!(matches!(
+        err_bad_path,
+        RevolverError::InvalidExecutable { .. }
+    ));
+
+    // Direct public library spawn_child_process must also refuse drive-relative
+    // and plain relative paths fail-closed.
+    let err_spawn_drive = spawn_child_process(
+        Path::new(&drive_relative_direct),
+        &[],
+        tmp.path(),
+        &current_ambient_map(),
+        Duration::from_secs(1),
+    )
+    .await
+    .err()
+    .expect("direct spawn must reject drive-relative path");
+    assert!(matches!(err_spawn_drive, RevolverError::ProcessSpawn(_)));
+
+    let err_spawn_rel = spawn_child_process(
+        Path::new(r".\pinned-demo.exe"),
+        &[],
+        tmp.path(),
+        &current_ambient_map(),
+        Duration::from_secs(1),
+    )
+    .await
+    .err()
+    .expect("direct spawn must reject relative path");
+    assert!(matches!(err_spawn_rel, RevolverError::ProcessSpawn(_)));
+
+    // Valid cwd-relative path and bare name from strictly absolute startup PATH
+    // both produce strictly absolute pinned paths (Prefix + RootDir).
+    let cli_cwd_rel =
+        parse_cli_args(["mcp-revolver", "--", r".\pinned-demo.exe"])
+            .expect("parse");
+    let cfg_cwd_rel = ProxyConfig::from_cli_with_context(
+        cli_cwd_rel,
+        tmp.path(),
+        &BTreeMap::new(),
+    )
+    .expect("cwd-relative .exe must resolve");
+    assert!(cfg_cwd_rel.resolved_command.is_absolute());
+    assert!(
+        cfg_cwd_rel
+            .resolved_command
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    );
+    assert!(
+        cfg_cwd_rel
+            .resolved_command
+            .components()
+            .any(|c| matches!(c, Component::RootDir))
+    );
+
+    let mut good_path_env = BTreeMap::new();
+    good_path_env.insert("PATH".to_string(), tmp.path().display().to_string());
+    let cli_bare =
+        parse_cli_args(["mcp-revolver", "--", "pinned-demo"]).expect("parse");
+    let cfg_bare = ProxyConfig::from_cli_with_context(
+        cli_bare,
+        tmp.path(),
+        &good_path_env,
+    )
+    .expect("bare name from absolute PATH must resolve");
+    assert!(cfg_bare.resolved_command.is_absolute());
 }

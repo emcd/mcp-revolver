@@ -120,7 +120,8 @@ pub trait ProcessOps: Send + Sync {
     ) -> std::result::Result<(), i32>;
 
     /// Observes process-group membership read-only while `leader_pid` still
-    /// pins `pgid` unreaped (prior to `waitpid`).
+    /// pins `pgid` unreaped (prior to `waitpid`), honoring `deadline` as a
+    /// best-effort cutoff before any synchronous syscall or retry.
     ///
     /// Defaults to [`GroupPreReapObservation::Unsupported`] on platforms and
     /// test doubles that do not implement active pre-reap group observation.
@@ -128,6 +129,7 @@ pub trait ProcessOps: Send + Sync {
         &self,
         _pgid: i32,
         _leader_pid: i32,
+        _deadline: Instant,
     ) -> GroupPreReapObservation {
         GroupPreReapObservation::Unsupported
     }
@@ -325,14 +327,14 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
         let reap_floor_deadline =
             total_deadline.checked_sub(reserved_reap).unwrap_or(start);
 
-        let mut leader_exited = false;
+        let mut leader_exited_gracefully = false;
         // Phase 1: graceful stdin-close wait (up to 40% on Unix, up to 80% on
         // Windows with zero outbound console-group signals, never touching the
         // reserved 20% post-kill floor).
         let graceful_deadline =
             (start + graceful_budget).min(reap_floor_deadline);
         match self.wait_nonreaping_until(graceful_deadline).await {
-            WaitNonReaping::Exited => leader_exited = true,
+            WaitNonReaping::Exited => leader_exited_gracefully = true,
             WaitNonReaping::LostProof(errno) => {
                 self.state = OwnershipState::RetiredReapOnly;
                 return TeardownOutcome::Unconfirmed {
@@ -349,7 +351,7 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
         // Phase 2 (Unix only): anchored SIGTERM escalation (up to 40%).
         // Windows never sends outbound numeric GenerateConsoleCtrlEvent calls.
         #[cfg(not(windows))]
-        if !leader_exited {
+        if !leader_exited_gracefully {
             if let Err(errno) =
                 self.ops.signal_group(self.pgid, GroupSignal::Term)
             {
@@ -360,21 +362,17 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             }
             let term_deadline =
                 (Instant::now() + term_budget).min(reap_floor_deadline);
-            match self.wait_nonreaping_until(term_deadline).await {
-                WaitNonReaping::Exited => {
-                    leader_exited = true;
-                },
-                WaitNonReaping::LostProof(errno) => {
-                    self.state = OwnershipState::RetiredReapOnly;
-                    return TeardownOutcome::Unconfirmed {
-                        pgid: self.pgid,
-                        reason: format!(
-                            "lost ownership proof during SIGTERM wait \
-                             (errno {errno})"
-                        ),
-                    };
-                },
-                WaitNonReaping::StillRunning => {},
+            if let WaitNonReaping::LostProof(errno) =
+                self.wait_nonreaping_until(term_deadline).await
+            {
+                self.state = OwnershipState::RetiredReapOnly;
+                return TeardownOutcome::Unconfirmed {
+                    pgid: self.pgid,
+                    reason: format!(
+                        "lost ownership proof during SIGTERM wait \
+                         (errno {errno})"
+                    ),
+                };
             }
         }
 
@@ -397,10 +395,13 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
         // waitpid), preserving reap budget and emitting zero additional
         // signals.
         #[cfg(not(windows))]
-        self.wait_for_pre_reap_group_drain(total_deadline, leader_exited)
-            .await;
+        self.wait_for_pre_reap_group_drain(
+            total_deadline,
+            leader_exited_gracefully,
+        )
+        .await;
         #[cfg(windows)]
-        let _ = leader_exited;
+        let _ = leader_exited_gracefully;
 
         // Phase 3: reap/wait and confirm within reserved 20% + unused earlier
         // remainder.
@@ -411,79 +412,88 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
     async fn wait_for_pre_reap_group_drain(
         &self,
         total_deadline: Instant,
-        leader_exited: bool,
+        leader_exited_gracefully: bool,
     ) {
-        match self.ops.observe_group_before_reap(self.pgid, self.pid) {
-            GroupPreReapObservation::Unsupported => {
-                // Platforms without active pre-reap group observation keep
-                // their existing leader-exited-early settle without adding a
-                // blind sleep on other paths.
-                if leader_exited {
-                    let now = Instant::now();
-                    if total_deadline > now {
-                        let settle = ((total_deadline - now) / 2)
-                            .min(Duration::from_millis(50));
-                        if !settle.is_zero() {
-                            tokio::time::sleep(settle).await;
-                        }
-                    }
-                }
-            },
-            GroupPreReapObservation::LeaderOnly => {},
-            GroupPreReapObservation::Unknown(errno) => {
+        // Compute cutoff before any observation so at least half of the
+        // remaining teardown budget is reserved for reaping the leader.
+        let start = Instant::now();
+        let observe_deadline =
+            start + (total_deadline.saturating_duration_since(start) / 2);
+        if start >= observe_deadline {
+            debug!(
+                pid = self.pid,
+                pgid = self.pgid,
+                source = self.source_kind,
+                "skipping pre-reap group observation because cutoff is \
+                 already reached"
+            );
+            return;
+        }
+
+        let poll_interval = Duration::from_millis(5);
+        loop {
+            let now = Instant::now();
+            if now >= observe_deadline {
                 debug!(
                     pid = self.pid,
                     pgid = self.pgid,
                     source = self.source_kind,
-                    errno,
-                    "pre-reap group observation returned unknown; proceeding \
-                     to fail-closed reap boundary"
+                    "pre-reap group observation cutoff reached; proceeding to \
+                     reap"
                 );
-            },
-            GroupPreReapObservation::DescendantsPresent => {
-                let poll_interval = Duration::from_millis(5);
-                let start = Instant::now();
-                // Reserve at least half of the remaining budget for reaping
-                // the direct leader.
-                let observe_deadline = start
-                    + (total_deadline.saturating_duration_since(start) / 2);
-                loop {
-                    let now = Instant::now();
-                    if now >= observe_deadline {
+                return;
+            }
+            match self.ops.observe_group_before_reap(
+                self.pgid,
+                self.pid,
+                observe_deadline,
+            ) {
+                GroupPreReapObservation::Unsupported => {
+                    // Platforms without active pre-reap observation preserve
+                    // the original Phase-1 graceful-exit settle trigger only
+                    // (zero added delay on SIGTERM-exited or SIGKILL paths).
+                    if leader_exited_gracefully {
+                        let after = Instant::now();
+                        if total_deadline > after {
+                            let settle = ((total_deadline - after) / 2)
+                                .min(Duration::from_millis(50));
+                            if !settle.is_zero() {
+                                tokio::time::sleep(settle).await;
+                            }
+                        }
+                    }
+                    return;
+                },
+                GroupPreReapObservation::LeaderOnly => return,
+                GroupPreReapObservation::Unknown(errno) => {
+                    debug!(
+                        pid = self.pid,
+                        pgid = self.pgid,
+                        source = self.source_kind,
+                        errno,
+                        "pre-reap group observation returned unknown; \
+                         proceeding to fail-closed reap boundary"
+                    );
+                    return;
+                },
+                GroupPreReapObservation::DescendantsPresent => {
+                    let after_obs = Instant::now();
+                    if after_obs >= observe_deadline {
                         debug!(
                             pid = self.pid,
                             pgid = self.pgid,
                             source = self.source_kind,
-                            "pre-reap group observation budget exhausted with \
+                            "pre-reap group observation cutoff reached with \
                              descendants still present; proceeding to reap"
                         );
                         return;
                     }
                     tokio::time::sleep(
-                        poll_interval.min(observe_deadline - now),
+                        poll_interval.min(observe_deadline - after_obs),
                     )
                     .await;
-                    match self
-                        .ops
-                        .observe_group_before_reap(self.pgid, self.pid)
-                    {
-                        GroupPreReapObservation::LeaderOnly
-                        | GroupPreReapObservation::Unsupported => return,
-                        GroupPreReapObservation::Unknown(errno) => {
-                            debug!(
-                                pid = self.pid,
-                                pgid = self.pgid,
-                                source = self.source_kind,
-                                errno,
-                                "pre-reap group observation returned unknown; \
-                                 proceeding to fail-closed reap boundary"
-                            );
-                            return;
-                        },
-                        GroupPreReapObservation::DescendantsPresent => {},
-                    }
-                }
-            },
+                },
+            }
         }
     }
 
@@ -785,14 +795,15 @@ impl ProcessOps for SystemProcessOps {
         &self,
         pgid: i32,
         leader_pid: i32,
+        deadline: Instant,
     ) -> GroupPreReapObservation {
         #[cfg(unix)]
         {
-            unix::observe_group_before_reap(pgid, leader_pid)
+            unix::observe_group_before_reap(pgid, leader_pid, deadline)
         }
         #[cfg(not(unix))]
         {
-            let _ = (pgid, leader_pid);
+            let _ = (pgid, leader_pid, deadline);
             GroupPreReapObservation::Unsupported
         }
     }

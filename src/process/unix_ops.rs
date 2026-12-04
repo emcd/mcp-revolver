@@ -103,9 +103,11 @@ pub(super) fn probe_group_at_reap_boundary(pgid: i32) -> GroupProbeOutcome {
 /// Classifies a complete (non-truncated) process-group member PID list while
 /// `leader_pid` still pins the group unreaped.
 ///
-/// Requires positively observing `leader_pid` in `pids` to return
-/// [`GroupPreReapObservation::LeaderOnly`]; an empty or leader-omitting list is
-/// treated as [`GroupPreReapObservation::Unknown`], never as empty.
+/// Validates the entire slice before returning: any non-positive PID returns
+/// [`GroupPreReapObservation::Unknown`] (`EINVAL`), and omitting `leader_pid`
+/// returns [`GroupPreReapObservation::Unknown`] (`ENOENT`), never
+/// [`GroupPreReapObservation::LeaderOnly`] or
+/// [`GroupPreReapObservation::DescendantsPresent`].
 #[must_use]
 pub fn classify_pgrp_members(
     pids: &[i32],
@@ -115,6 +117,7 @@ pub fn classify_pgrp_members(
         return GroupPreReapObservation::Unknown(libc::EINVAL);
     }
     let mut saw_leader = false;
+    let mut saw_descendant = false;
     for &pid in pids {
         if pid <= 0 {
             return GroupPreReapObservation::Unknown(libc::EINVAL);
@@ -122,19 +125,23 @@ pub fn classify_pgrp_members(
         if pid == leader_pid {
             saw_leader = true;
         } else {
-            return GroupPreReapObservation::DescendantsPresent;
+            saw_descendant = true;
         }
     }
-    if saw_leader {
-        GroupPreReapObservation::LeaderOnly
+    if !saw_leader {
+        return GroupPreReapObservation::Unknown(libc::ENOENT);
+    }
+    if saw_descendant {
+        GroupPreReapObservation::DescendantsPresent
     } else {
-        GroupPreReapObservation::Unknown(libc::ENOENT)
+        GroupPreReapObservation::LeaderOnly
     }
 }
 
 /// Byte size of `struct kinfo_proc` on 64-bit macOS (`x86_64` and `aarch64`),
-/// verified at runtime against `KERN_PROC_PID` for the current process before
-/// trusting any `KERN_PROC_PGRP` enumeration.
+/// cross-checked by a bounded-size defensive layout check against
+/// `KERN_PROC_PID` for the current process before parsing `KERN_PROC_PGRP`
+/// buffers.
 #[cfg(target_os = "macos")]
 const KINFO_PROC_SIZE: usize = 648;
 /// Byte offset of `kp_proc.p_pid` inside 64-bit macOS `struct kinfo_proc`.
@@ -144,7 +151,7 @@ const KINFO_PROC_PID_OFFSET: usize = 40;
 const KINFO_PROC_WORDS: usize = KINFO_PROC_SIZE / std::mem::size_of::<u64>();
 
 #[cfg(target_os = "macos")]
-fn verify_macos_kinfo_proc_abi() -> bool {
+fn verify_macos_kinfo_proc_layout() -> bool {
     use std::sync::OnceLock;
 
     static VERIFIED: OnceLock<bool> = OnceLock::new();
@@ -198,19 +205,27 @@ fn verify_macos_kinfo_proc_abi() -> bool {
 ///
 /// Unlike `proc_listpgrppids` (which omits `zombproc` entries),
 /// `KERN_PROC_PGRP` walks `pgrp->pg_members` directly, including unreaped
-/// zombies and exiting members. Treats ABI self-check failure, denied,
-/// failed, misaligned, truncated, or leader-omitting results as
+/// zombies and exiting members. Performs a bounded-size defensive layout check
+/// via `KERN_PROC_PID`, enforces `deadline` before the initial syscall and
+/// before every buffer-growth retry (best-effort synchronous bound; an
+/// individual kernel `sysctl` call has no timeout parameter), and treats
+/// expired cutoffs, layout mismatch, denied, failed, misaligned, truncated,
+/// malformed, or leader-omitting results as
 /// [`GroupPreReapObservation::Unknown`], never as empty.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn observe_group_before_reap(
     pgid: i32,
     leader_pid: i32,
+    deadline: std::time::Instant,
 ) -> GroupPreReapObservation {
     if pgid <= 0 || leader_pid <= 0 {
         return GroupPreReapObservation::Unknown(libc::EINVAL);
     }
-    if !verify_macos_kinfo_proc_abi() {
+    if std::time::Instant::now() >= deadline {
+        return GroupPreReapObservation::Unknown(libc::ETIMEDOUT);
+    }
+    if !verify_macos_kinfo_proc_layout() {
         return GroupPreReapObservation::Unknown(libc::EIO);
     }
 
@@ -219,6 +234,9 @@ pub fn observe_group_before_reap(
     let mut slots = INITIAL_SLOTS;
 
     loop {
+        if std::time::Instant::now() >= deadline {
+            return GroupPreReapObservation::Unknown(libc::ETIMEDOUT);
+        }
         let Some(words) = slots.checked_mul(KINFO_PROC_WORDS) else {
             return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
         };
@@ -283,6 +301,7 @@ pub fn observe_group_before_reap(
 pub(super) fn observe_group_before_reap(
     _pgid: i32,
     _leader_pid: i32,
+    _deadline: std::time::Instant,
 ) -> GroupPreReapObservation {
     GroupPreReapObservation::Unsupported
 }

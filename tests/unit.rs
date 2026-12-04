@@ -2,6 +2,9 @@
 
 #[path = "unit/cli.rs"]
 mod cli;
+#[cfg(not(windows))]
+#[path = "unit/pre_reap_observation.rs"]
+mod pre_reap_observation;
 #[path = "unit/process.rs"]
 mod process;
 #[path = "unit/process_ownership.rs"]

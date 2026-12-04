@@ -301,46 +301,158 @@ async fn benign_leader_exits_first_still_terminates_in_group_grandchild() {
 }
 
 #[cfg(unix)]
+fn find_python3_unix() -> std::path::PathBuf {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("python3");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from("/usr/bin/python3")
+}
+
+#[cfg(unix)]
+async fn wait_for_nonempty_file(path: &std::path::Path) -> String {
+    for _ in 0..200 {
+        if let Ok(text) = fs::read_to_string(path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for readiness file {}", path.display());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn stubborn_sigterm_ignoring_child_reaped_cleanly_in_reserved_window() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempDir::new().expect("tempdir");
-    let ready_file = tmp.path().join("ready");
-    let script = tmp.path().join("stubborn-child");
-    let body = format!(
-        "#!/bin/sh\ntrap '' TERM\ntouch '{}'\nwhile true; do sleep 1; done\n",
-        ready_file.display()
-    );
-    fs::write(&script, body).expect("write script");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
-        .expect("chmod +x");
+    let ready_file = tmp.path().join("leader-ready");
+    let ready_tmp = tmp.path().join("leader-ready.tmp");
+    let python = find_python3_unix();
+    let code = "import os, pathlib, signal, sys, time\n\
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                tmp, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n\
+                tmp.write_text(str(os.getpid()))\n\
+                tmp.replace(dst)\n\
+                while True: time.sleep(10)\n";
+    let args = vec![
+        "-c".to_string(),
+        code.to_string(),
+        ready_tmp.display().to_string(),
+        ready_file.display().to_string(),
+    ];
 
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let mut child = spawn_child_process(
-        &script,
-        &[],
+        &python,
+        &args,
         tmp.path(),
         &env,
         Duration::from_millis(500),
     )
     .await
-    .expect("spawn");
-    for _ in 0..100 {
-        if ready_file.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(ready_file.exists(), "stubborn child should trap TERM");
+    .expect("spawn leader-only stubborn child");
+    let reported_pid: i32 = wait_for_nonempty_file(&ready_file)
+        .await
+        .parse()
+        .expect("leader pid");
+    assert_eq!(
+        reported_pid,
+        child.handle.pid(),
+        "leader-only helper must report its own PID after installing SIG_IGN"
+    );
 
     let outcome = child.teardown(Duration::from_millis(400)).await;
     assert!(
         matches!(outcome, TeardownOutcome::Confirmed { .. }),
-        "stubborn child must be reaped cleanly within reserved 20% window: \
-         {outcome:?}"
+        "leader-only stubborn child (pid {}) must be reaped cleanly within \
+         reserved 20% window: {outcome:?}",
+        child.handle.pid()
     );
     assert_eq!(child.handle.ownership_state(), OwnershipState::Reaped);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stubborn_sigterm_ignoring_child_with_acknowledged_descendant_reaped_cleanly()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let leader_tmp = tmp.path().join("leader.tmp");
+    let leader_ready = tmp.path().join("leader.ready");
+    let desc_tmp = tmp.path().join("desc.tmp");
+    let desc_ready = tmp.path().join("desc.ready");
+    let python = find_python3_unix();
+    let desc_code = "import os, pathlib, signal, sys, time\n\
+                     signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                     tmp, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n\
+                     tmp.write_text(f'{os.getpid()}:{os.getpgrp()}')\n\
+                     tmp.replace(dst)\n\
+                     while True: time.sleep(10)\n";
+    let leader_code = "import os, pathlib, signal, subprocess, sys, time\n\
+                       signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                       subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], sys.argv[3]])\n\
+                       tmp, dst = pathlib.Path(sys.argv[4]), pathlib.Path(sys.argv[5])\n\
+                       tmp.write_text(str(os.getpid()))\n\
+                       tmp.replace(dst)\n\
+                       while True: time.sleep(10)\n";
+    let args = vec![
+        "-c".to_string(),
+        leader_code.to_string(),
+        desc_code.to_string(),
+        desc_tmp.display().to_string(),
+        desc_ready.display().to_string(),
+        leader_tmp.display().to_string(),
+        leader_ready.display().to_string(),
+    ];
+
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let mut child = spawn_child_process(
+        &python,
+        &args,
+        tmp.path(),
+        &env,
+        Duration::from_millis(500),
+    )
+    .await
+    .expect("spawn stubborn leader with descendant");
+
+    let leader_pid: i32 = wait_for_nonempty_file(&leader_ready)
+        .await
+        .parse()
+        .expect("leader pid");
+    assert_eq!(leader_pid, child.handle.pid());
+    let desc_info = wait_for_nonempty_file(&desc_ready).await;
+    let (desc_pid_s, desc_pgid_s) =
+        desc_info.split_once(':').expect("desc pid:pgid");
+    let desc_pid: i32 = desc_pid_s.parse().expect("desc pid");
+    let desc_pgid: i32 = desc_pgid_s.parse().expect("desc pgid");
+    assert_ne!(desc_pid, leader_pid, "descendant must be distinct process");
+    assert_eq!(
+        desc_pgid, leader_pid,
+        "descendant must acknowledge membership in leader pgid"
+    );
+    assert_eq!(
+        unsafe { libc::getpgid(desc_pid) },
+        leader_pid,
+        "OS getpgid must confirm descendant is in leader process group"
+    );
+
+    let outcome = child.teardown(Duration::from_millis(400)).await;
+    assert!(
+        matches!(outcome, TeardownOutcome::Confirmed { .. }),
+        "stubborn leader {leader_pid} with acknowledged in-group descendant \
+         {desc_pid} must confirm teardown cleanly: {outcome:?}"
+    );
+    assert_eq!(child.handle.ownership_state(), OwnershipState::Reaped);
+    assert!(
+        !pid_exists(desc_pid),
+        "in-group descendant {desc_pid} must be terminated"
+    );
 }
 
 #[cfg(unix)]

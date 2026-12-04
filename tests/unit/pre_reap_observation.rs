@@ -590,13 +590,15 @@ async fn macos_kern_proc_pgrp_observes_anchored_leader_and_descendant() {
     let desc_pgid: i32 = desc_pgid_s.parse().expect("desc pgid");
     assert_eq!(desc_pgid, leader_pid);
 
-    // 0. Expired deadline fails closed to Unknown(ETIMEDOUT) immediately.
+    // 0. Expired deadline before initial layout probe fails closed to
+    // Unknown(ETIMEDOUT) and must not cache a permanent layout mismatch.
     assert_eq!(
         observe_macos_pgrp_before_reap(leader_pid, leader_pid, Instant::now()),
         GroupPreReapObservation::Unknown(libc::ETIMEDOUT)
     );
 
-    // 1. Live leader + live acknowledged descendant -> DescendantsPresent.
+    // 1. Live leader + live acknowledged descendant -> DescendantsPresent
+    // (also proving step 0 did not poison layout verification).
     assert_eq!(
         observe_macos_pgrp_before_reap(
             leader_pid,
@@ -605,6 +607,13 @@ async fn macos_kern_proc_pgrp_observes_anchored_leader_and_descendant() {
         ),
         GroupPreReapObservation::DescendantsPresent,
         "live leader + live descendant must report DescendantsPresent"
+    );
+
+    // 1b. Expired deadline after layout probe is cached still refuses
+    // KERN_PROC_PGRP syscall admission with Unknown(ETIMEDOUT).
+    assert_eq!(
+        observe_macos_pgrp_before_reap(leader_pid, leader_pid, Instant::now()),
+        GroupPreReapObservation::Unknown(libc::ETIMEDOUT)
     );
 
     // 2. Kill leader only (keeping it unreaped zombie via waitid(WNOWAIT))

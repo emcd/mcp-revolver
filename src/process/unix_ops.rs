@@ -151,38 +151,53 @@ const KINFO_PROC_PID_OFFSET: usize = 40;
 const KINFO_PROC_WORDS: usize = KINFO_PROC_SIZE / std::mem::size_of::<u64>();
 
 #[cfg(target_os = "macos")]
-fn verify_macos_kinfo_proc_layout() -> bool {
+fn verify_macos_kinfo_proc_layout(
+    deadline: std::time::Instant,
+) -> Result<bool, i32> {
     use std::sync::OnceLock;
 
     static VERIFIED: OnceLock<bool> = OnceLock::new();
-    *VERIFIED.get_or_init(|| {
-        const {
-            assert!(
-                KINFO_PROC_SIZE.is_multiple_of(std::mem::size_of::<u64>())
-            );
-            assert!(KINFO_PROC_PID_OFFSET + 4 <= KINFO_PROC_SIZE);
-        }
-        let my_pid = unsafe { libc::getpid() };
-        if my_pid <= 0 {
-            return false;
-        }
-        let mut mib: [libc::c_int; 4] =
-            [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, my_pid];
-        let mut buf = [0u64; KINFO_PROC_WORDS];
-        let mut len = KINFO_PROC_SIZE;
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                4,
-                buf.as_mut_ptr().cast::<libc::c_void>(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 || len != KINFO_PROC_SIZE {
-            return false;
-        }
+    if let Some(&verified) = VERIFIED.get() {
+        return Ok(verified);
+    }
+    const {
+        assert!(KINFO_PROC_SIZE.is_multiple_of(std::mem::size_of::<u64>()));
+        assert!(KINFO_PROC_PID_OFFSET + 4 <= KINFO_PROC_SIZE);
+    }
+    if std::time::Instant::now() >= deadline {
+        return Err(libc::ETIMEDOUT);
+    }
+    let my_pid = unsafe { libc::getpid() };
+    if my_pid <= 0 {
+        return Ok(false);
+    }
+    let mut mib: [libc::c_int; 4] =
+        [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, my_pid];
+    let mut buf = [0u64; KINFO_PROC_WORDS];
+    let mut len = KINFO_PROC_SIZE;
+    // Recheck immediately before entering sysctl so preparation time cannot
+    // admit a kernel call at or after the cutoff; never cache expiration as a
+    // permanent layout mismatch.
+    if std::time::Instant::now() >= deadline {
+        return Err(libc::ETIMEDOUT);
+    }
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        return Err(errno);
+    }
+    let valid = if len == KINFO_PROC_SIZE {
         let bytes = unsafe {
             std::slice::from_raw_parts(
                 buf.as_ptr().cast::<u8>(),
@@ -196,7 +211,11 @@ fn verify_macos_kinfo_proc_layout() -> bool {
             bytes[KINFO_PROC_PID_OFFSET + 3],
         ]);
         observed == my_pid
-    })
+    } else {
+        false
+    };
+    let _ = VERIFIED.set(valid);
+    Ok(*VERIFIED.get().unwrap_or(&valid))
 }
 
 /// Observes process-group membership on macOS via `sysctl`
@@ -206,11 +225,13 @@ fn verify_macos_kinfo_proc_layout() -> bool {
 /// Unlike `proc_listpgrppids` (which omits `zombproc` entries),
 /// `KERN_PROC_PGRP` walks `pgrp->pg_members` directly, including unreaped
 /// zombies and exiting members. Performs a bounded-size defensive layout check
-/// via `KERN_PROC_PID`, enforces `deadline` before the initial syscall and
-/// before every buffer-growth retry (best-effort synchronous bound; an
-/// individual kernel `sysctl` call has no timeout parameter), and treats
-/// expired cutoffs, layout mismatch, denied, failed, misaligned, truncated,
-/// malformed, or leader-omitting results as
+/// via `KERN_PROC_PID`, enforces `deadline` before buffer allocation and
+/// immediately before every `sysctl` entry (including the initial layout probe
+/// and each buffer-growth retry; best-effort synchronous bound because an
+/// admitted kernel `sysctl` call cannot be preempted mid-call), never caches
+/// transient layout-admission expiration or syscall errors as a permanent
+/// mismatch, and treats expired cutoffs, layout mismatch, denied, failed,
+/// misaligned, truncated, malformed, or leader-omitting results as
 /// [`GroupPreReapObservation::Unknown`], never as empty.
 #[cfg(target_os = "macos")]
 #[must_use]
@@ -222,11 +243,10 @@ pub fn observe_group_before_reap(
     if pgid <= 0 || leader_pid <= 0 {
         return GroupPreReapObservation::Unknown(libc::EINVAL);
     }
-    if std::time::Instant::now() >= deadline {
-        return GroupPreReapObservation::Unknown(libc::ETIMEDOUT);
-    }
-    if !verify_macos_kinfo_proc_layout() {
-        return GroupPreReapObservation::Unknown(libc::EIO);
+    match verify_macos_kinfo_proc_layout(deadline) {
+        Ok(true) => {},
+        Ok(false) => return GroupPreReapObservation::Unknown(libc::EIO),
+        Err(errno) => return GroupPreReapObservation::Unknown(errno),
     }
 
     const INITIAL_SLOTS: usize = 64;
@@ -251,6 +271,11 @@ pub fn observe_group_before_reap(
             libc::KERN_PROC_PGRP,
             pgid as libc::c_int,
         ];
+        // Recheck immediately before entering sysctl so buffer allocation and
+        // zeroing cannot push kernel entry past the cutoff.
+        if std::time::Instant::now() >= deadline {
+            return GroupPreReapObservation::Unknown(libc::ETIMEDOUT);
+        }
         let rc = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),

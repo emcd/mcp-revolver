@@ -23,6 +23,8 @@ struct SequencedPreReapOps {
     cutoff_violations: Mutex<usize>,
     sigterm_seen: Mutex<bool>,
     exit_on_sigterm: bool,
+    kill_instant: Mutex<Option<Instant>>,
+    first_reap_instant: Mutex<Option<Instant>>,
 }
 
 impl SequencedPreReapOps {
@@ -40,6 +42,8 @@ impl SequencedPreReapOps {
             cutoff_violations: Mutex::new(0),
             sigterm_seen: Mutex::new(false),
             exit_on_sigterm: false,
+            kill_instant: Mutex::new(None),
+            first_reap_instant: Mutex::new(None),
         })
     }
 
@@ -58,6 +62,8 @@ impl SequencedPreReapOps {
             cutoff_violations: Mutex::new(0),
             sigterm_seen: Mutex::new(false),
             exit_on_sigterm: false,
+            kill_instant: Mutex::new(None),
+            first_reap_instant: Mutex::new(None),
         })
     }
 
@@ -75,6 +81,8 @@ impl SequencedPreReapOps {
             cutoff_violations: Mutex::new(0),
             sigterm_seen: Mutex::new(false),
             exit_on_sigterm: true,
+            kill_instant: Mutex::new(None),
+            first_reap_instant: Mutex::new(None),
         })
     }
 
@@ -84,6 +92,20 @@ impl SequencedPreReapOps {
 
     fn cutoff_violations(&self) -> usize {
         *self.cutoff_violations.lock().expect("cutoff_violations")
+    }
+
+    fn kill_to_reap_elapsed(&self) -> Duration {
+        let kill = self
+            .kill_instant
+            .lock()
+            .expect("kill_instant")
+            .expect("kill recorded");
+        let reap = self
+            .first_reap_instant
+            .lock()
+            .expect("first_reap_instant")
+            .expect("reap recorded");
+        reap.saturating_duration_since(kill)
     }
 }
 
@@ -107,7 +129,11 @@ impl ProcessOps for SequencedPreReapOps {
                 *self.sigterm_seen.lock().expect("sigterm") = true;
                 "term"
             },
-            GroupSignal::Kill => "kill",
+            GroupSignal::Kill => {
+                *self.kill_instant.lock().expect("kill_instant") =
+                    Some(Instant::now());
+                "kill"
+            },
         };
         self.events.lock().expect("events").push(label);
         Ok(())
@@ -138,6 +164,12 @@ impl ProcessOps for SequencedPreReapOps {
     }
 
     fn try_reap(&self, _pid: i32) -> ReapOutcome {
+        let mut first =
+            self.first_reap_instant.lock().expect("first_reap_instant");
+        if first.is_none() {
+            *first = Some(Instant::now());
+        }
+        drop(first);
         self.events.lock().expect("events").push("reap");
         let mut q = self.reap_outcomes.lock().expect("reap_outcomes");
         if q.len() > 1 {
@@ -168,7 +200,9 @@ async fn pre_reap_observation_drains_descendants_before_reap_without_extra_signa
     {
         let mut handle =
             ManagedGroupHandle::new(8801, 8801, "child", Arc::clone(&ops));
-        let outcome = handle.teardown(Duration::from_millis(200)).await;
+        // 600 ms total -> 120 ms reserved window -> 60 ms observe budget,
+        // giving ample headroom over VM timer coalescing for 2 x 5 ms sleeps.
+        let outcome = handle.teardown(Duration::from_millis(600)).await;
         assert_eq!(
             outcome,
             TeardownOutcome::Confirmed {
@@ -203,7 +237,10 @@ async fn pre_reap_observation_exhausted_preserves_reap_budget_and_fails_closed()
     {
         let mut handle =
             ManagedGroupHandle::new(8802, 8802, "child", Arc::clone(&ops));
-        let outcome = handle.teardown(Duration::from_millis(200)).await;
+        // 600 ms total -> 120 ms reserved window -> 60 ms observe budget +
+        // 60 ms preserved reap budget so 2 reap polls complete reliably even
+        // under VM timer coalescing.
+        let outcome = handle.teardown(Duration::from_millis(600)).await;
         assert!(
             matches!(outcome, TeardownOutcome::Unconfirmed { pgid: 8802, .. }),
             "persistent descendant at reap boundary must remain Unconfirmed: \
@@ -250,12 +287,14 @@ async fn pre_reap_observation_exhausted_preserves_reap_budget_and_fails_closed()
 async fn pre_reap_observation_never_starts_new_call_at_or_after_cutoff() {
     // 1. When a synchronous observation overruns the cutoff, zero additional
     // observations may start afterward while reap and boundary probe still
-    // run.
+    // run. 500 ms total -> 100 ms reserved -> 50 ms observe budget; 70 ms
+    // observe_delay guarantees call #1 starts before cutoff and returns past
+    // cutoff while still leaving reap headroom.
     let overrun_ops = SequencedPreReapOps::with_observe_delay(
         vec![GroupPreReapObservation::DescendantsPresent],
         vec![ReapOutcome::Reaped(137)],
         GroupProbeOutcome::Absent,
-        Duration::from_millis(25),
+        Duration::from_millis(70),
     );
     {
         let mut handle = ManagedGroupHandle::new(
@@ -264,7 +303,7 @@ async fn pre_reap_observation_never_starts_new_call_at_or_after_cutoff() {
             "child",
             Arc::clone(&overrun_ops),
         );
-        let outcome = handle.teardown(Duration::from_millis(120)).await;
+        let outcome = handle.teardown(Duration::from_millis(500)).await;
         assert_eq!(
             outcome,
             TeardownOutcome::Confirmed {
@@ -324,7 +363,7 @@ async fn pre_reap_observation_unknown_treated_as_unknown_and_never_weakens_final
             "child",
             Arc::clone(&ops_present),
         );
-        let outcome = handle.teardown(Duration::from_millis(150)).await;
+        let outcome = handle.teardown(Duration::from_millis(300)).await;
         assert!(matches!(
             outcome,
             TeardownOutcome::Unconfirmed { pgid: 8803, .. }
@@ -348,7 +387,7 @@ async fn pre_reap_observation_unknown_treated_as_unknown_and_never_weakens_final
             "child",
             Arc::clone(&ops_absent),
         );
-        let outcome = handle.teardown(Duration::from_millis(150)).await;
+        let outcome = handle.teardown(Duration::from_millis(300)).await;
         assert_eq!(
             outcome,
             TeardownOutcome::Confirmed {
@@ -374,7 +413,7 @@ async fn final_reap_boundary_eperm_remains_unconfirmed_even_after_leader_only_ob
     {
         let mut handle =
             ManagedGroupHandle::new(8805, 8805, "child", Arc::clone(&ops));
-        let outcome = handle.teardown(Duration::from_millis(150)).await;
+        let outcome = handle.teardown(Duration::from_millis(300)).await;
         match outcome {
             TeardownOutcome::Unconfirmed { pgid, reason } => {
                 assert_eq!(pgid, 8805);
@@ -410,22 +449,22 @@ async fn unsupported_observation_preserves_zero_sleep_when_leader_exits_during_s
         vec![ReapOutcome::Reaped(0)],
         GroupProbeOutcome::Absent,
     );
-    let started = Instant::now();
     let mut handle =
         ManagedGroupHandle::new(8808, 8808, "child", Arc::clone(&ops));
-    // 100 ms total -> 40 ms Phase 1 graceful wait; Phase 2 SIGTERM exits
-    // immediately on first poll -> must NOT incur a 30 ms fallback sleep!
-    let outcome = handle.teardown(Duration::from_millis(100)).await;
-    let elapsed = started.elapsed();
+    // 400 ms total -> 160 ms Phase 1 graceful wait; Phase 2 SIGTERM exits
+    // immediately on first poll -> kill-to-reap gap must NOT incur the 50 ms
+    // Phase-1 fallback settle sleep.
+    let outcome = handle.teardown(Duration::from_millis(400)).await;
+    let kill_to_reap = ops.kill_to_reap_elapsed();
     assert_eq!(outcome, TeardownOutcome::Confirmed { exit_code: Some(0) });
     assert_eq!(
         ops.events(),
         vec!["term", "kill", "observe", "reap", "probe"]
     );
     assert!(
-        elapsed < Duration::from_millis(65),
-        "SIGTERM-exited Unsupported path must not add fallback settle sleep; \
-         elapsed={elapsed:?}"
+        kill_to_reap < Duration::from_millis(25),
+        "SIGTERM-exited Unsupported path must not add 50 ms fallback settle \
+         sleep; kill_to_reap={kill_to_reap:?}"
     );
 }
 

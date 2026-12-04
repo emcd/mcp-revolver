@@ -154,11 +154,17 @@ const KINFO_PROC_WORDS: usize = KINFO_PROC_SIZE / std::mem::size_of::<u64>();
 fn verify_macos_kinfo_proc_layout(
     deadline: std::time::Instant,
 ) -> Result<bool, i32> {
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
-    static VERIFIED: OnceLock<bool> = OnceLock::new();
-    if let Some(&verified) = VERIFIED.get() {
-        return Ok(verified);
+    const UNCHECKED: u8 = 0;
+    const VERIFIED: u8 = 1;
+    const INVALID: u8 = 2;
+    static LAYOUT_STATE: AtomicU8 = AtomicU8::new(UNCHECKED);
+
+    match LAYOUT_STATE.load(Ordering::Acquire) {
+        VERIFIED => return Ok(true),
+        INVALID => return Ok(false),
+        _ => {},
     }
     const {
         assert!(KINFO_PROC_SIZE.is_multiple_of(std::mem::size_of::<u64>()));
@@ -214,8 +220,19 @@ fn verify_macos_kinfo_proc_layout(
     } else {
         false
     };
-    let _ = VERIFIED.set(valid);
-    Ok(*VERIFIED.get().unwrap_or(&valid))
+    // Wait-free publication: avoid OnceLock::set blocking on a concurrent
+    // initializer while still caching only completed rc == 0 layout checks.
+    let next = if valid { VERIFIED } else { INVALID };
+    let published = match LAYOUT_STATE.compare_exchange(
+        UNCHECKED,
+        next,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => next,
+        Err(existing) => existing,
+    };
+    Ok(published == VERIFIED)
 }
 
 /// Observes process-group membership on macOS via `sysctl`

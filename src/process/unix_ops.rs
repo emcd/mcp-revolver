@@ -132,10 +132,72 @@ pub fn classify_pgrp_members(
     }
 }
 
-/// Observes process-group membership on macOS via `proc_listpgrppids` while
-/// `leader_pid` still pins `pgid` unreaped.
+/// Byte size of `struct kinfo_proc` on 64-bit macOS (`x86_64` and `aarch64`),
+/// verified at runtime against `KERN_PROC_PID` for the current process before
+/// trusting any `KERN_PROC_PGRP` enumeration.
+#[cfg(target_os = "macos")]
+const KINFO_PROC_SIZE: usize = 648;
+/// Byte offset of `kp_proc.p_pid` inside 64-bit macOS `struct kinfo_proc`.
+#[cfg(target_os = "macos")]
+const KINFO_PROC_PID_OFFSET: usize = 40;
+#[cfg(target_os = "macos")]
+const KINFO_PROC_WORDS: usize = KINFO_PROC_SIZE / std::mem::size_of::<u64>();
+
+#[cfg(target_os = "macos")]
+fn verify_macos_kinfo_proc_abi() -> bool {
+    use std::sync::OnceLock;
+
+    static VERIFIED: OnceLock<bool> = OnceLock::new();
+    *VERIFIED.get_or_init(|| {
+        const {
+            assert!(KINFO_PROC_SIZE % std::mem::size_of::<u64>() == 0);
+            assert!(KINFO_PROC_PID_OFFSET + 4 <= KINFO_PROC_SIZE);
+        }
+        let my_pid = unsafe { libc::getpid() };
+        if my_pid <= 0 {
+            return false;
+        }
+        let mut mib: [libc::c_int; 4] =
+            [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, my_pid];
+        let mut buf = [0u64; KINFO_PROC_WORDS];
+        let mut len = KINFO_PROC_SIZE;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len != KINFO_PROC_SIZE {
+            return false;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().cast::<u8>(),
+                KINFO_PROC_SIZE,
+            )
+        };
+        let observed = i32::from_ne_bytes([
+            bytes[KINFO_PROC_PID_OFFSET],
+            bytes[KINFO_PROC_PID_OFFSET + 1],
+            bytes[KINFO_PROC_PID_OFFSET + 2],
+            bytes[KINFO_PROC_PID_OFFSET + 3],
+        ]);
+        observed == my_pid
+    })
+}
+
+/// Observes process-group membership on macOS via `sysctl`
+/// (`CTL_KERN`, `KERN_PROC`, `KERN_PROC_PGRP`) while `leader_pid` still pins
+/// `pgid` unreaped.
 ///
-/// Treats denied, failed, misaligned, truncated, or leader-omitting results as
+/// Unlike `proc_listpgrppids` (which omits `zombproc` entries),
+/// `KERN_PROC_PGRP` walks `pgrp->pg_members` directly, including unreaped
+/// zombies and exiting members. Treats ABI self-check failure, denied,
+/// failed, misaligned, truncated, or leader-omitting results as
 /// [`GroupPreReapObservation::Unknown`], never as empty.
 #[cfg(target_os = "macos")]
 #[must_use]
@@ -146,40 +208,51 @@ pub fn observe_group_before_reap(
     if pgid <= 0 || leader_pid <= 0 {
         return GroupPreReapObservation::Unknown(libc::EINVAL);
     }
+    if !verify_macos_kinfo_proc_abi() {
+        return GroupPreReapObservation::Unknown(libc::EIO);
+    }
 
     const INITIAL_SLOTS: usize = 64;
     const MAX_SLOTS: usize = 4096;
     let mut slots = INITIAL_SLOTS;
 
     loop {
-        let mut buf = vec![0 as libc::pid_t; slots];
-        let Some(buf_bytes_usize) =
-            slots.checked_mul(std::mem::size_of::<libc::pid_t>())
-        else {
+        let Some(words) = slots.checked_mul(KINFO_PROC_WORDS) else {
             return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
         };
-        let Ok(buf_bytes) = libc::c_int::try_from(buf_bytes_usize) else {
+        let Some(cap_bytes) = slots.checked_mul(KINFO_PROC_SIZE) else {
             return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
         };
-        let bytes = unsafe {
-            libc::proc_listpgrppids(
-                pgid as libc::pid_t,
+        let mut buf = vec![0u64; words];
+        let mut len = cap_bytes;
+        let mut mib: [libc::c_int; 4] = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PGRP,
+            pgid as libc::c_int,
+        ];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
                 buf.as_mut_ptr().cast::<libc::c_void>(),
-                buf_bytes,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
             )
         };
-        if bytes < 0 {
+        if rc != 0 {
             let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::ENOMEM && slots < MAX_SLOTS {
+                slots = (slots * 2).min(MAX_SLOTS);
+                continue;
+            }
             return GroupPreReapObservation::Unknown(errno);
         }
-        let Ok(bytes_usize) = usize::try_from(bytes) else {
-            return GroupPreReapObservation::Unknown(libc::EIO);
-        };
-        let pid_size = std::mem::size_of::<libc::pid_t>();
-        if bytes_usize > buf_bytes_usize || bytes_usize % pid_size != 0 {
+        if len > cap_bytes || len % KINFO_PROC_SIZE != 0 {
             return GroupPreReapObservation::Unknown(libc::EIO);
         }
-        let count = bytes_usize / pid_size;
+        let count = len / KINFO_PROC_SIZE;
         if count == slots {
             if slots >= MAX_SLOTS {
                 return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
@@ -187,7 +260,20 @@ pub fn observe_group_before_reap(
             slots = (slots * 2).min(MAX_SLOTS);
             continue;
         }
-        return classify_pgrp_members(&buf[..count], leader_pid);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len)
+        };
+        let mut pids = Vec::with_capacity(count);
+        for entry in bytes.chunks_exact(KINFO_PROC_SIZE) {
+            let pid = i32::from_ne_bytes([
+                entry[KINFO_PROC_PID_OFFSET],
+                entry[KINFO_PROC_PID_OFFSET + 1],
+                entry[KINFO_PROC_PID_OFFSET + 2],
+                entry[KINFO_PROC_PID_OFFSET + 3],
+            ]);
+            pids.push(pid);
+        }
+        return classify_pgrp_members(&pids, leader_pid);
     }
 }
 

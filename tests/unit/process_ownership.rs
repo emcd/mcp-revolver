@@ -799,8 +799,7 @@ fn classify_pgrp_members_requires_positive_leader_and_rejects_empty_or_invalid()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn macos_proc_listpgrppids_observes_anchored_leader_and_descendant_visibility()
- {
+async fn macos_kern_proc_pgrp_observes_anchored_leader_and_descendant() {
     use mcp_revolver::process::observe_macos_pgrp_before_reap;
     use std::collections::BTreeMap;
     use std::fs;
@@ -902,7 +901,7 @@ async fn macos_proc_listpgrppids_observes_anchored_leader_and_descendant_visibil
          DescendantsPresent"
     );
 
-    // 3. Kill descendant and wait for it to disappear -> proc_listpgrppids
+    // 3. Kill descendant and wait for it to disappear -> KERN_PROC_PGRP
     // must positively observe our unreaped zombie leader as LeaderOnly.
     unsafe {
         libc::kill(desc_pid, libc::SIGKILL);
@@ -919,7 +918,7 @@ async fn macos_proc_listpgrppids_observes_anchored_leader_and_descendant_visibil
     }
     assert!(
         saw_leader_only,
-        "proc_listpgrppids must observe unreaped zombie leader {leader_pid} \
+        "KERN_PROC_PGRP must observe unreaped zombie leader {leader_pid} \
          as LeaderOnly once descendant {desc_pid} drains; last_obs={last_obs:?}"
     );
 

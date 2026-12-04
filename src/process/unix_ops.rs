@@ -5,7 +5,8 @@ use std::io;
 use std::os::fd::RawFd;
 
 use crate::process::{
-    GroupProbeOutcome, GroupSignal, PollExitOutcome, ReapOutcome,
+    GroupPreReapObservation, GroupProbeOutcome, GroupSignal, PollExitOutcome,
+    ReapOutcome,
 };
 
 pub(super) fn poll_exit_nonreaping(pid: i32) -> PollExitOutcome {
@@ -97,6 +98,105 @@ pub(super) fn probe_group_at_reap_boundary(pgid: i32) -> GroupProbeOutcome {
     } else {
         GroupProbeOutcome::Uncertain(errno)
     }
+}
+
+/// Classifies a complete (non-truncated) process-group member PID list while
+/// `leader_pid` still pins the group unreaped.
+///
+/// Requires positively observing `leader_pid` in `pids` to return
+/// [`GroupPreReapObservation::LeaderOnly`]; an empty or leader-omitting list is
+/// treated as [`GroupPreReapObservation::Unknown`], never as empty.
+#[must_use]
+pub fn classify_pgrp_members(
+    pids: &[i32],
+    leader_pid: i32,
+) -> GroupPreReapObservation {
+    if leader_pid <= 0 {
+        return GroupPreReapObservation::Unknown(libc::EINVAL);
+    }
+    let mut saw_leader = false;
+    for &pid in pids {
+        if pid <= 0 {
+            return GroupPreReapObservation::Unknown(libc::EINVAL);
+        }
+        if pid == leader_pid {
+            saw_leader = true;
+        } else {
+            return GroupPreReapObservation::DescendantsPresent;
+        }
+    }
+    if saw_leader {
+        GroupPreReapObservation::LeaderOnly
+    } else {
+        GroupPreReapObservation::Unknown(libc::ENOENT)
+    }
+}
+
+/// Observes process-group membership on macOS via `proc_listpgrppids` while
+/// `leader_pid` still pins `pgid` unreaped.
+///
+/// Treats denied, failed, misaligned, truncated, or leader-omitting results as
+/// [`GroupPreReapObservation::Unknown`], never as empty.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn observe_group_before_reap(
+    pgid: i32,
+    leader_pid: i32,
+) -> GroupPreReapObservation {
+    if pgid <= 0 || leader_pid <= 0 {
+        return GroupPreReapObservation::Unknown(libc::EINVAL);
+    }
+
+    const INITIAL_SLOTS: usize = 64;
+    const MAX_SLOTS: usize = 4096;
+    let mut slots = INITIAL_SLOTS;
+
+    loop {
+        let mut buf = vec![0 as libc::pid_t; slots];
+        let Some(buf_bytes_usize) =
+            slots.checked_mul(std::mem::size_of::<libc::pid_t>())
+        else {
+            return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
+        };
+        let Ok(buf_bytes) = libc::c_int::try_from(buf_bytes_usize) else {
+            return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
+        };
+        let bytes = unsafe {
+            libc::proc_listpgrppids(
+                pgid as libc::pid_t,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf_bytes,
+            )
+        };
+        if bytes < 0 {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return GroupPreReapObservation::Unknown(errno);
+        }
+        let Ok(bytes_usize) = usize::try_from(bytes) else {
+            return GroupPreReapObservation::Unknown(libc::EIO);
+        };
+        let pid_size = std::mem::size_of::<libc::pid_t>();
+        if bytes_usize > buf_bytes_usize || bytes_usize % pid_size != 0 {
+            return GroupPreReapObservation::Unknown(libc::EIO);
+        }
+        let count = bytes_usize / pid_size;
+        if count == slots {
+            if slots >= MAX_SLOTS {
+                return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
+            }
+            slots = (slots * 2).min(MAX_SLOTS);
+            continue;
+        }
+        return classify_pgrp_members(&buf[..count], leader_pid);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn observe_group_before_reap(
+    _pgid: i32,
+    _leader_pid: i32,
+) -> GroupPreReapObservation {
+    GroupPreReapObservation::Unsupported
 }
 
 fn normalize_wait_status(status: libc::c_int) -> i32 {

@@ -150,7 +150,9 @@ fn verify_macos_kinfo_proc_abi() -> bool {
     static VERIFIED: OnceLock<bool> = OnceLock::new();
     *VERIFIED.get_or_init(|| {
         const {
-            assert!(KINFO_PROC_SIZE % std::mem::size_of::<u64>() == 0);
+            assert!(
+                KINFO_PROC_SIZE.is_multiple_of(std::mem::size_of::<u64>())
+            );
             assert!(KINFO_PROC_PID_OFFSET + 4 <= KINFO_PROC_SIZE);
         }
         let my_pid = unsafe { libc::getpid() };
@@ -249,7 +251,7 @@ pub fn observe_group_before_reap(
             }
             return GroupPreReapObservation::Unknown(errno);
         }
-        if len > cap_bytes || len % KINFO_PROC_SIZE != 0 {
+        if len > cap_bytes || !len.is_multiple_of(KINFO_PROC_SIZE) {
             return GroupPreReapObservation::Unknown(libc::EIO);
         }
         let count = len / KINFO_PROC_SIZE;
@@ -264,7 +266,7 @@ pub fn observe_group_before_reap(
             std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len)
         };
         let mut pids = Vec::with_capacity(count);
-        for entry in bytes.chunks_exact(KINFO_PROC_SIZE) {
+        for entry in bytes.as_chunks::<KINFO_PROC_SIZE>().0 {
             let pid = i32::from_ne_bytes([
                 entry[KINFO_PROC_PID_OFFSET],
                 entry[KINFO_PROC_PID_OFFSET + 1],

@@ -12,8 +12,12 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
+pub use super::unix_ops::classify_pgrp_members;
+#[cfg(target_os = "macos")]
+pub use super::unix_ops::observe_group_before_reap as observe_macos_pgrp_before_reap;
 pub(super) use super::unix_ops::{
-    poll_exit_nonreaping, probe_group_at_reap_boundary, signal_group, try_reap,
+    observe_group_before_reap, poll_exit_nonreaping,
+    probe_group_at_reap_boundary, signal_group, try_reap,
 };
 use super::unix_ops::{report_exec_stage_errno_and_exit, write_all_intr};
 pub(super) use super::unix_pipes::StdioPlan;

@@ -29,11 +29,14 @@ pub use self::spawn::{
 };
 #[cfg(any(unix, windows))]
 pub use self::spawn::{RegisteredChildPipes, spawn_child_with_registrar};
+#[cfg(target_os = "macos")]
+pub use self::unix::observe_macos_pgrp_before_reap;
 #[cfg(unix)]
 pub use self::unix::{
-    ExecPipeOutcome, ExecStage, LaunchOps, install_default_sigchld_for_binary,
-    read_exec_status_bounded, resolve_launch_outcome,
-    validate_sigchld_disposition, validate_sigchld_reaping_policy,
+    ExecPipeOutcome, ExecStage, LaunchOps, classify_pgrp_members,
+    install_default_sigchld_for_binary, read_exec_status_bounded,
+    resolve_launch_outcome, validate_sigchld_disposition,
+    validate_sigchld_reaping_policy,
 };
 #[cfg(windows)]
 pub(crate) use self::windows::WindowsEnvPlan;
@@ -83,6 +86,22 @@ pub enum GroupProbeOutcome {
     Uncertain(i32),
 }
 
+/// Result of a read-only pre-reap process-group membership observation
+/// performed while the direct leader still pins the PGID (prior to `waitpid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupPreReapObservation {
+    /// Active pre-reap observation is not used on this platform or mock.
+    Unsupported,
+    /// Positively observed the unreaped `leader_pid` in `pgid` and zero other
+    /// members.
+    LeaderOnly,
+    /// Observed at least one non-leader member still in `pgid`.
+    DescendantsPresent,
+    /// Enumeration failed, was denied, was truncated, or omitted `leader_pid`.
+    /// Treated as unknown, never as empty.
+    Unknown(i32),
+}
+
 /// Platform operations seam enabling deterministic unit tests of teardown,
 /// reap timeouts, and retired-handle signal revocation.
 pub trait ProcessOps: Send + Sync {
@@ -99,6 +118,19 @@ pub trait ProcessOps: Send + Sync {
         pgid: i32,
         sig: GroupSignal,
     ) -> std::result::Result<(), i32>;
+
+    /// Observes process-group membership read-only while `leader_pid` still
+    /// pins `pgid` unreaped (prior to `waitpid`).
+    ///
+    /// Defaults to [`GroupPreReapObservation::Unsupported`] on platforms and
+    /// test doubles that do not implement active pre-reap group observation.
+    fn observe_group_before_reap(
+        &self,
+        _pgid: i32,
+        _leader_pid: i32,
+    ) -> GroupPreReapObservation {
+        GroupPreReapObservation::Unsupported
+    }
 
     /// Attempts a single non-blocking reap of `pid`.
     fn try_reap(&self, pid: i32) -> ReapOutcome;
@@ -328,17 +360,21 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
             }
             let term_deadline =
                 (Instant::now() + term_budget).min(reap_floor_deadline);
-            if let WaitNonReaping::LostProof(errno) =
-                self.wait_nonreaping_until(term_deadline).await
-            {
-                self.state = OwnershipState::RetiredReapOnly;
-                return TeardownOutcome::Unconfirmed {
-                    pgid: self.pgid,
-                    reason: format!(
-                        "lost ownership proof during SIGTERM wait \
-                         (errno {errno})"
-                    ),
-                };
+            match self.wait_nonreaping_until(term_deadline).await {
+                WaitNonReaping::Exited => {
+                    leader_exited = true;
+                },
+                WaitNonReaping::LostProof(errno) => {
+                    self.state = OwnershipState::RetiredReapOnly;
+                    return TeardownOutcome::Unconfirmed {
+                        pgid: self.pgid,
+                        reason: format!(
+                            "lost ownership proof during SIGTERM wait \
+                             (errno {errno})"
+                        ),
+                    };
+                },
+                WaitNonReaping::StillRunning => {},
             }
         }
 
@@ -356,26 +392,99 @@ impl<O: ProcessOps> ManagedGroupHandle<O> {
         // Permanently revoke signal/termination authority before reaping.
         self.state = OwnershipState::RetiredReapOnly;
 
-        // On Unix, allow asynchronous kernel SIGKILL delivery to in-group
-        // descendants to settle while the leader still pins the PGID, before
-        // releasing the anchor via waitpid. Zero additional signals are sent.
+        // On Unix, wait for in-group descendants to drain while the unreaped
+        // leader still pins the PGID (prior to releasing the anchor via
+        // waitpid), preserving reap budget and emitting zero additional
+        // signals.
         #[cfg(not(windows))]
-        if leader_exited {
-            let now = Instant::now();
-            if total_deadline > now {
-                let settle = ((total_deadline - now) / 2)
-                    .min(Duration::from_millis(50));
-                if !settle.is_zero() {
-                    tokio::time::sleep(settle).await;
-                }
-            }
-        }
+        self.wait_for_pre_reap_group_drain(total_deadline, leader_exited)
+            .await;
         #[cfg(windows)]
         let _ = leader_exited;
 
         // Phase 3: reap/wait and confirm within reserved 20% + unused earlier
         // remainder.
         self.reap_and_confirm_until(total_deadline).await
+    }
+
+    #[cfg(not(windows))]
+    async fn wait_for_pre_reap_group_drain(
+        &self,
+        total_deadline: Instant,
+        leader_exited: bool,
+    ) {
+        match self.ops.observe_group_before_reap(self.pgid, self.pid) {
+            GroupPreReapObservation::Unsupported => {
+                // Platforms without active pre-reap group observation keep
+                // their existing leader-exited-early settle without adding a
+                // blind sleep on other paths.
+                if leader_exited {
+                    let now = Instant::now();
+                    if total_deadline > now {
+                        let settle = ((total_deadline - now) / 2)
+                            .min(Duration::from_millis(50));
+                        if !settle.is_zero() {
+                            tokio::time::sleep(settle).await;
+                        }
+                    }
+                }
+            },
+            GroupPreReapObservation::LeaderOnly => {},
+            GroupPreReapObservation::Unknown(errno) => {
+                debug!(
+                    pid = self.pid,
+                    pgid = self.pgid,
+                    source = self.source_kind,
+                    errno,
+                    "pre-reap group observation returned unknown; proceeding \
+                     to fail-closed reap boundary"
+                );
+            },
+            GroupPreReapObservation::DescendantsPresent => {
+                let poll_interval = Duration::from_millis(5);
+                let start = Instant::now();
+                // Reserve at least half of the remaining budget for reaping
+                // the direct leader.
+                let observe_deadline = start
+                    + (total_deadline.saturating_duration_since(start) / 2);
+                loop {
+                    let now = Instant::now();
+                    if now >= observe_deadline {
+                        debug!(
+                            pid = self.pid,
+                            pgid = self.pgid,
+                            source = self.source_kind,
+                            "pre-reap group observation budget exhausted with \
+                             descendants still present; proceeding to reap"
+                        );
+                        return;
+                    }
+                    tokio::time::sleep(
+                        poll_interval.min(observe_deadline - now),
+                    )
+                    .await;
+                    match self
+                        .ops
+                        .observe_group_before_reap(self.pgid, self.pid)
+                    {
+                        GroupPreReapObservation::LeaderOnly
+                        | GroupPreReapObservation::Unsupported => return,
+                        GroupPreReapObservation::Unknown(errno) => {
+                            debug!(
+                                pid = self.pid,
+                                pgid = self.pgid,
+                                source = self.source_kind,
+                                errno,
+                                "pre-reap group observation returned unknown; \
+                                 proceeding to fail-closed reap boundary"
+                            );
+                            return;
+                        },
+                        GroupPreReapObservation::DescendantsPresent => {},
+                    }
+                }
+            },
+        }
     }
 
     async fn wait_nonreaping_until(
@@ -669,6 +778,22 @@ impl ProcessOps for SystemProcessOps {
         {
             let _ = (pgid, sig);
             Ok(())
+        }
+    }
+
+    fn observe_group_before_reap(
+        &self,
+        pgid: i32,
+        leader_pid: i32,
+    ) -> GroupPreReapObservation {
+        #[cfg(unix)]
+        {
+            unix::observe_group_before_reap(pgid, leader_pid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (pgid, leader_pid);
+            GroupPreReapObservation::Unsupported
         }
     }
 

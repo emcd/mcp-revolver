@@ -5,7 +5,8 @@ use std::io;
 use std::os::fd::RawFd;
 
 use crate::process::{
-    GroupProbeOutcome, GroupSignal, PollExitOutcome, ReapOutcome,
+    GroupPreReapObservation, GroupProbeOutcome, GroupSignal, PollExitOutcome,
+    ReapOutcome,
 };
 
 pub(super) fn poll_exit_nonreaping(pid: i32) -> PollExitOutcome {
@@ -97,6 +98,193 @@ pub(super) fn probe_group_at_reap_boundary(pgid: i32) -> GroupProbeOutcome {
     } else {
         GroupProbeOutcome::Uncertain(errno)
     }
+}
+
+/// Classifies a complete (non-truncated) process-group member PID list while
+/// `leader_pid` still pins the group unreaped.
+///
+/// Requires positively observing `leader_pid` in `pids` to return
+/// [`GroupPreReapObservation::LeaderOnly`]; an empty or leader-omitting list is
+/// treated as [`GroupPreReapObservation::Unknown`], never as empty.
+#[must_use]
+pub fn classify_pgrp_members(
+    pids: &[i32],
+    leader_pid: i32,
+) -> GroupPreReapObservation {
+    if leader_pid <= 0 {
+        return GroupPreReapObservation::Unknown(libc::EINVAL);
+    }
+    let mut saw_leader = false;
+    for &pid in pids {
+        if pid <= 0 {
+            return GroupPreReapObservation::Unknown(libc::EINVAL);
+        }
+        if pid == leader_pid {
+            saw_leader = true;
+        } else {
+            return GroupPreReapObservation::DescendantsPresent;
+        }
+    }
+    if saw_leader {
+        GroupPreReapObservation::LeaderOnly
+    } else {
+        GroupPreReapObservation::Unknown(libc::ENOENT)
+    }
+}
+
+/// Byte size of `struct kinfo_proc` on 64-bit macOS (`x86_64` and `aarch64`),
+/// verified at runtime against `KERN_PROC_PID` for the current process before
+/// trusting any `KERN_PROC_PGRP` enumeration.
+#[cfg(target_os = "macos")]
+const KINFO_PROC_SIZE: usize = 648;
+/// Byte offset of `kp_proc.p_pid` inside 64-bit macOS `struct kinfo_proc`.
+#[cfg(target_os = "macos")]
+const KINFO_PROC_PID_OFFSET: usize = 40;
+#[cfg(target_os = "macos")]
+const KINFO_PROC_WORDS: usize = KINFO_PROC_SIZE / std::mem::size_of::<u64>();
+
+#[cfg(target_os = "macos")]
+fn verify_macos_kinfo_proc_abi() -> bool {
+    use std::sync::OnceLock;
+
+    static VERIFIED: OnceLock<bool> = OnceLock::new();
+    *VERIFIED.get_or_init(|| {
+        const {
+            assert!(
+                KINFO_PROC_SIZE.is_multiple_of(std::mem::size_of::<u64>())
+            );
+            assert!(KINFO_PROC_PID_OFFSET + 4 <= KINFO_PROC_SIZE);
+        }
+        let my_pid = unsafe { libc::getpid() };
+        if my_pid <= 0 {
+            return false;
+        }
+        let mut mib: [libc::c_int; 4] =
+            [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, my_pid];
+        let mut buf = [0u64; KINFO_PROC_WORDS];
+        let mut len = KINFO_PROC_SIZE;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len != KINFO_PROC_SIZE {
+            return false;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().cast::<u8>(),
+                KINFO_PROC_SIZE,
+            )
+        };
+        let observed = i32::from_ne_bytes([
+            bytes[KINFO_PROC_PID_OFFSET],
+            bytes[KINFO_PROC_PID_OFFSET + 1],
+            bytes[KINFO_PROC_PID_OFFSET + 2],
+            bytes[KINFO_PROC_PID_OFFSET + 3],
+        ]);
+        observed == my_pid
+    })
+}
+
+/// Observes process-group membership on macOS via `sysctl`
+/// (`CTL_KERN`, `KERN_PROC`, `KERN_PROC_PGRP`) while `leader_pid` still pins
+/// `pgid` unreaped.
+///
+/// Unlike `proc_listpgrppids` (which omits `zombproc` entries),
+/// `KERN_PROC_PGRP` walks `pgrp->pg_members` directly, including unreaped
+/// zombies and exiting members. Treats ABI self-check failure, denied,
+/// failed, misaligned, truncated, or leader-omitting results as
+/// [`GroupPreReapObservation::Unknown`], never as empty.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn observe_group_before_reap(
+    pgid: i32,
+    leader_pid: i32,
+) -> GroupPreReapObservation {
+    if pgid <= 0 || leader_pid <= 0 {
+        return GroupPreReapObservation::Unknown(libc::EINVAL);
+    }
+    if !verify_macos_kinfo_proc_abi() {
+        return GroupPreReapObservation::Unknown(libc::EIO);
+    }
+
+    const INITIAL_SLOTS: usize = 64;
+    const MAX_SLOTS: usize = 4096;
+    let mut slots = INITIAL_SLOTS;
+
+    loop {
+        let Some(words) = slots.checked_mul(KINFO_PROC_WORDS) else {
+            return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
+        };
+        let Some(cap_bytes) = slots.checked_mul(KINFO_PROC_SIZE) else {
+            return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
+        };
+        let mut buf = vec![0u64; words];
+        let mut len = cap_bytes;
+        let mut mib: [libc::c_int; 4] = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PGRP,
+            pgid as libc::c_int,
+        ];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::ENOMEM && slots < MAX_SLOTS {
+                slots = (slots * 2).min(MAX_SLOTS);
+                continue;
+            }
+            return GroupPreReapObservation::Unknown(errno);
+        }
+        if len > cap_bytes || !len.is_multiple_of(KINFO_PROC_SIZE) {
+            return GroupPreReapObservation::Unknown(libc::EIO);
+        }
+        let count = len / KINFO_PROC_SIZE;
+        if count == slots {
+            if slots >= MAX_SLOTS {
+                return GroupPreReapObservation::Unknown(libc::EOVERFLOW);
+            }
+            slots = (slots * 2).min(MAX_SLOTS);
+            continue;
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len)
+        };
+        let mut pids = Vec::with_capacity(count);
+        for entry in bytes.as_chunks::<KINFO_PROC_SIZE>().0 {
+            let pid = i32::from_ne_bytes([
+                entry[KINFO_PROC_PID_OFFSET],
+                entry[KINFO_PROC_PID_OFFSET + 1],
+                entry[KINFO_PROC_PID_OFFSET + 2],
+                entry[KINFO_PROC_PID_OFFSET + 3],
+            ]);
+            pids.push(pid);
+        }
+        return classify_pgrp_members(&pids, leader_pid);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn observe_group_before_reap(
+    _pgid: i32,
+    _leader_pid: i32,
+) -> GroupPreReapObservation {
+    GroupPreReapObservation::Unsupported
 }
 
 fn normalize_wait_status(status: libc::c_int) -> i32 {

@@ -15,8 +15,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::harness::{
-    TestClient, build_config, current_ambient_env, default_state,
-    parse_tool_result, write_fake_mcp_server, write_state,
+    TEST_SHUTDOWN_TIMEOUT_MS, TestClient, build_config, current_ambient_env,
+    default_state, parse_tool_result, write_fake_mcp_server, write_state,
 };
 
 #[tokio::test]
@@ -36,7 +36,7 @@ async fn paginated_tools_list_single_injection_page2_collision_and_cycle() {
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -90,7 +90,7 @@ async fn paginated_tools_list_single_injection_page2_collision_and_cycle() {
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -125,7 +125,7 @@ async fn paginated_tools_list_single_injection_page2_collision_and_cycle() {
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -170,7 +170,7 @@ async fn in_generation_list_changed_invalidates_before_and_mid_scan() {
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -220,7 +220,7 @@ async fn in_generation_list_changed_invalidates_before_and_mid_scan() {
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -288,7 +288,7 @@ async fn stateless_arguments_environment_path_pinning_and_launch_enoexec() {
             "--envvar-regex",
             "^(PATH|DROP_ME|AGENTMUX_.*)$",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             "fake-mcp",
             "--default-flag",
@@ -500,7 +500,7 @@ async fn raw_frame_duplicate_keys_rejected_preserving_live_child() {
             "mcp-revolver",
             "--allow-envvar-assignment",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],

@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::harness::{
-    TestClient, build_config, current_ambient_env, default_state,
-    parse_tool_result, write_fake_mcp_server, write_state,
+    TEST_SHUTDOWN_TIMEOUT_MS, TEST_STARTUP_TIMEOUT_MS, TestClient,
+    build_config, current_ambient_env, default_state, parse_tool_result,
+    write_fake_mcp_server, write_state,
 };
 
 #[tokio::test]
@@ -27,9 +28,9 @@ async fn stateful_initialize_relay_restart_and_compatibility_rejection() {
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--startup-timeout-ms",
-            "5000",
+            TEST_STARTUP_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -243,9 +244,9 @@ async fn stateless_discover_relay_restart_and_supported_versions_regression() {
             "--notify-list-changed",
             "never",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--startup-timeout-ms",
-            "5000",
+            TEST_STARTUP_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -353,7 +354,7 @@ async fn legacy_rmcp_crash_on_discover_auto_respawn_and_reject_mode() {
             "--discover-mode",
             "auto",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -384,7 +385,7 @@ async fn legacy_rmcp_crash_on_discover_auto_respawn_and_reject_mode() {
             "--discover-mode",
             "reject",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],

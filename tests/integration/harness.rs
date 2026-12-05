@@ -147,6 +147,26 @@ pub fn build_config(
         .expect("validate test ProxyConfig")
 }
 
+/// Generous per-frame and shutdown-wait timeout for integration test clients
+/// (wider on Windows to absorb cold `python.exe` startup/Defender scanning on
+/// freshly provisioned CI runners without slowing passing tests).
+pub const TEST_IO_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_secs(25)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Default `--shutdown-timeout-ms` budget for integration tests (wider on
+/// Windows so the 20% reserved post-`TerminateJobObject` confirmation floor
+/// has headroom under CI VM contention while clean EOF exits stay immediate).
+pub const TEST_SHUTDOWN_TIMEOUT_MS: &str =
+    if cfg!(windows) { "2000" } else { "500" };
+
+/// Default `--startup-timeout-ms` budget for normal readiness integration
+/// tests (wider on Windows to absorb cold `python.exe` launches).
+pub const TEST_STARTUP_TIMEOUT_MS: &str =
+    if cfg!(windows) { "15000" } else { "5000" };
+
 /// Async in-process MCP client attached to a [`ProxySession`] over duplex
 /// pipes.
 pub struct TestClient {
@@ -218,7 +238,7 @@ impl TestClient {
 
     /// Reads one JSON-RPC frame from proxy stdout under a generous timeout.
     pub async fn recv(&mut self) -> Value {
-        self.recv_timeout(Duration::from_secs(10))
+        self.recv_timeout(TEST_IO_TIMEOUT)
             .await
             .expect("expected JSON-RPC frame before timeout")
     }
@@ -281,7 +301,7 @@ impl TestClient {
     pub async fn shutdown(self) -> ProxyExitCode {
         let _ = self.shutdown_tx.send(true);
         drop(self.writer);
-        tokio::time::timeout(Duration::from_secs(10), self.session_task)
+        tokio::time::timeout(TEST_IO_TIMEOUT, self.session_task)
             .await
             .expect("session task timed out on shutdown")
             .expect("session task panicked")
@@ -290,7 +310,7 @@ impl TestClient {
     /// Closes upstream stdin (EOF) and waits for the session exit code.
     pub async fn close_eof(self) -> ProxyExitCode {
         drop(self.writer);
-        tokio::time::timeout(Duration::from_secs(10), self.session_task)
+        tokio::time::timeout(TEST_IO_TIMEOUT, self.session_task)
             .await
             .expect("session task timed out on EOF")
             .expect("session task panicked")

@@ -247,7 +247,7 @@ async fn concurrent_windows_launches_isolate_stdio_handles_via_handle_list() {
     let mut fast_stdout = fast.stdout.take().expect("fast stdout");
     let mut out = String::new();
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(15),
         fast_stdout.read_to_string(&mut out),
     )
     .await
@@ -323,7 +323,8 @@ async fn post_create_registrar_fault_rolls_back_and_abrupt_drop_terminates_in_jo
     )
     .await
     .expect("spawn child with grandchild");
-    let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(5)).await;
+    let gc_pid =
+        wait_for_pid_file(&gc_pid_file, Duration::from_secs(15)).await;
     let gc_handle =
         open_process_sync(gc_pid).expect("open grandchild handle before drop");
 
@@ -361,7 +362,8 @@ async fn leader_exits_first_and_windows_build_with_grandchild_teardown_confirm_j
     )
     .await
     .expect("spawn leader-exits-first");
-    let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(5)).await;
+    let gc_pid =
+        wait_for_pid_file(&gc_pid_file, Duration::from_secs(15)).await;
     let gc_handle =
         open_process_sync(gc_pid).expect("open grandchild before teardown");
 
@@ -389,14 +391,14 @@ async fn leader_exits_first_and_windows_build_with_grandchild_teardown_confirm_j
         &build_cmd,
         tmp.path(),
         &ambient,
-        Duration::from_secs(10),
-        Duration::from_secs(2),
+        Duration::from_secs(20),
+        Duration::from_secs(3),
         &mut rx,
     )
     .await;
     assert!(res.is_ok(), "build should succeed cleanly: {res:?}");
     let build_gc_pid =
-        wait_for_pid_file(&build_gc_file, Duration::from_secs(3)).await;
+        wait_for_pid_file(&build_gc_file, Duration::from_secs(15)).await;
     if let Some(h) = open_process_sync(build_gc_pid) {
         assert!(
             wait_for_handle_exit(&h, 3000),

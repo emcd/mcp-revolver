@@ -21,8 +21,8 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 use super::harness::{
-    TestClient, build_config, current_ambient_env, default_state,
-    parse_tool_result, write_fake_mcp_server, write_state,
+    TEST_SHUTDOWN_TIMEOUT_MS, TestClient, build_config, current_ambient_env,
+    default_state, parse_tool_result, write_fake_mcp_server, write_state,
 };
 
 struct UnconfirmedBuildRuntime {
@@ -157,7 +157,7 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
             "--build-with",
             fail_build_cmd,
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -218,7 +218,7 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
     let timeout_build_cmd = "sleep 10";
     #[cfg(windows)]
     let timeout_build_cmd = "ping -n 15 127.0.0.1 >nul";
-    let timeout_shutdown_ms = if cfg!(windows) { "1500" } else { "300" };
+    let timeout_shutdown_ms = if cfg!(windows) { "2500" } else { "300" };
     let cfg_timeout = build_config(
         &[
             "mcp-revolver",
@@ -248,6 +248,13 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
     let (is_err, to_body) = parse_tool_result(&to_resp);
     assert!(is_err);
     assert_eq!(to_body["build"]["timedOut"], true);
+    assert_ne!(
+        to_body
+            .get("teardownUnconfirmed")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "timed-out build teardown must confirm cleanly: {to_body}"
+    );
     assert_eq!(to_body["backend"]["running"], true);
     assert_eq!(client_to.close_eof().await, ProxyExitCode::OK);
 
@@ -262,7 +269,7 @@ async fn build_with_fail_timeout_pass_and_concurrent_restart() {
             "--build-with",
             pass_build_cmd,
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -328,7 +335,7 @@ async fn unconfirmed_build_teardown_keeps_live_child_forwarding_and_exits_124()
             "--build-with",
             "true",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -420,7 +427,7 @@ async fn terminal_child_teardown_unconfirmed_blocks_builds_spawns_and_signals()
             "--build-with",
             "true",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -507,13 +514,14 @@ async fn unexpected_crash_drains_buffered_reply_and_hung_replacement_recovers()
     let script_str = script.display().to_string();
     let ambient = current_ambient_env();
 
+    let startup_timeout_ms = if cfg!(windows) { "2000" } else { "350" };
     let cfg = build_config(
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "400",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--startup-timeout-ms",
-            "350",
+            startup_timeout_ms,
             "--",
             &script_str,
         ],

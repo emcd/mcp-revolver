@@ -6,3 +6,14 @@
 # every nextest invocation MUST pass
 # `--config-file .auxiliary/configuration/nextest.toml` explicitly.
 # Reference: https://nexte.st/docs/configuration/
+
+# Limit concurrent heavy subprocess-spawning tests on Windows runners so
+# simultaneous cold `python.exe` / `cmd.exe` launches do not saturate small
+# Windows CI VMs or Defender real-time scanning during parallel `gates-dev` runs.
+[test-groups.windows-subprocess]
+max-threads = 2
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'binary(integration) | test(/^windows_native::/)'
+test-group = 'windows-subprocess'

@@ -32,8 +32,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::harness::{
-    TestClient, build_config, current_ambient_env, default_state,
-    find_python3, parse_tool_result, write_fake_mcp_server, write_state,
+    TEST_IO_TIMEOUT, TEST_SHUTDOWN_TIMEOUT_MS, TestClient, build_config,
+    current_ambient_env, default_state, find_python3, parse_tool_result,
+    write_fake_mcp_server, write_state,
 };
 
 fn open_process_sync(pid: u32) -> Option<OwnedHandle> {
@@ -121,7 +122,7 @@ async fn windows_binary_stdout_purity_log_file_stdin_eof_and_build_vs_child_env_
             build_marker.display()
         ))
         .arg("--shutdown-timeout-ms")
-        .arg("500")
+        .arg(TEST_SHUTDOWN_TIMEOUT_MS)
         .arg("--")
         .arg(&py)
         .arg(&script)
@@ -150,7 +151,7 @@ async fn windows_binary_stdout_purity_log_file_stdin_eof_and_build_vs_child_env_
     stdin.flush().await.expect("flush init");
 
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+    tokio::time::timeout(TEST_IO_TIMEOUT, stdout.read_line(&mut line))
         .await
         .expect("init reply timeout")
         .expect("read init");
@@ -179,7 +180,7 @@ async fn windows_binary_stdout_purity_log_file_stdin_eof_and_build_vs_child_env_
     stdin.flush().await.expect("flush echo");
 
     line.clear();
-    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+    tokio::time::timeout(TEST_IO_TIMEOUT, stdout.read_line(&mut line))
         .await
         .expect("echo reply timeout")
         .expect("read echo");
@@ -206,13 +207,10 @@ async fn windows_binary_stdout_purity_log_file_stdin_eof_and_build_vs_child_env_
     let mut restart_reply = None;
     for _ in 0..8 {
         line.clear();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            stdout.read_line(&mut line),
-        )
-        .await
-        .expect("restart reply timeout")
-        .expect("read restart");
+        tokio::time::timeout(TEST_IO_TIMEOUT, stdout.read_line(&mut line))
+            .await
+            .expect("restart reply timeout")
+            .expect("read restart");
         let msg: Value = serde_json::from_str(&line).expect("json");
         if msg.get("id") == Some(&json!(3)) {
             restart_reply = Some(msg);
@@ -232,7 +230,7 @@ async fn windows_binary_stdout_purity_log_file_stdin_eof_and_build_vs_child_env_
 
     // Close stdin EOF -> proxy must exit cleanly with status 0.
     drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+    let status = tokio::time::timeout(TEST_IO_TIMEOUT, child.wait())
         .await
         .expect("binary must exit promptly on stdin EOF")
         .expect("wait");
@@ -258,7 +256,7 @@ async fn windows_abrupt_proxy_termination_cleans_up_independently_observed_grand
     let bin = env!("CARGO_BIN_EXE_mcp-revolver");
     let mut proxy = Command::new(bin)
         .arg("--shutdown-timeout-ms")
-        .arg("500")
+        .arg(TEST_SHUTDOWN_TIMEOUT_MS)
         .arg("--")
         .arg(&py)
         .arg(&script)
@@ -270,8 +268,7 @@ async fn windows_abrupt_proxy_termination_cleans_up_independently_observed_grand
 
     // Wait for the child to spawn its in-Job grandchild and independently open
     // a Win32 handle to the grandchild from outside the proxy.
-    let gc_pid =
-        wait_for_pid_file(&gc_pid_file, Duration::from_secs(10)).await;
+    let gc_pid = wait_for_pid_file(&gc_pid_file, TEST_IO_TIMEOUT).await;
     let gc_handle = open_process_sync(gc_pid)
         .expect("open grandchild handle independently");
 
@@ -306,7 +303,7 @@ async fn windows_enclosing_job_compatibility_and_incompatible_limit_refusal() {
     let compatible_job = create_enclosing_job(None);
     let mut compat_proxy = Command::new(bin)
         .arg("--shutdown-timeout-ms")
-        .arg("500")
+        .arg(TEST_SHUTDOWN_TIMEOUT_MS)
         .arg("--")
         .arg(&py)
         .arg(&script)
@@ -320,11 +317,10 @@ async fn windows_enclosing_job_compatibility_and_incompatible_limit_refusal() {
             AssignProcessToJobObject(compatible_job.as_raw_handle(), raw_h)
         };
     }
-    let _ =
-        wait_for_pid_file(&child_ran_marker, Duration::from_secs(10)).await;
+    let _ = wait_for_pid_file(&child_ran_marker, TEST_IO_TIMEOUT).await;
     drop(compat_proxy.stdin.take());
     let compat_status =
-        tokio::time::timeout(Duration::from_secs(10), compat_proxy.wait())
+        tokio::time::timeout(TEST_IO_TIMEOUT, compat_proxy.wait())
             .await
             .expect("compat proxy exit timeout")
             .expect("wait");
@@ -343,7 +339,7 @@ async fn windows_enclosing_job_compatibility_and_incompatible_limit_refusal() {
         .arg("--log-file")
         .arg(&log_file)
         .arg("--shutdown-timeout-ms")
-        .arg("500")
+        .arg(TEST_SHUTDOWN_TIMEOUT_MS)
         .arg("--")
         .arg(&py)
         .arg(&script)
@@ -376,13 +372,10 @@ async fn windows_enclosing_job_compatibility_and_incompatible_limit_refusal() {
         stdin.flush().await.expect("flush restart");
 
         let mut line = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            stdout.read_line(&mut line),
-        )
-        .await
-        .expect("refusal reply timeout")
-        .expect("read refusal");
+        tokio::time::timeout(TEST_IO_TIMEOUT, stdout.read_line(&mut line))
+            .await
+            .expect("refusal reply timeout")
+            .expect("read refusal");
         let resp: Value = serde_json::from_str(&line).expect("json");
         let (is_err, body) = parse_tool_result(&resp);
         assert!(
@@ -394,8 +387,7 @@ async fn windows_enclosing_job_compatibility_and_incompatible_limit_refusal() {
 
         drop(stdin);
         let _ =
-            tokio::time::timeout(Duration::from_secs(10), strict_proxy.wait())
-                .await;
+            tokio::time::timeout(TEST_IO_TIMEOUT, strict_proxy.wait()).await;
     } else {
         let _ = strict_proxy.kill().await;
     }
@@ -417,7 +409,7 @@ async fn windows_equivalent_key_conflict_and_unresponsive_child_teardown() {
             "mcp-revolver",
             "--allow-envvar-assignment",
             "--shutdown-timeout-ms",
-            "400",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &script_str,
         ],
@@ -472,7 +464,7 @@ async fn windows_launch_time_non_pe_replacement_rejected_without_cmd_fallback()
         &[
             "mcp-revolver",
             "--shutdown-timeout-ms",
-            "500",
+            TEST_SHUTDOWN_TIMEOUT_MS,
             "--",
             &exe_str,
             &script_str,
@@ -548,7 +540,7 @@ async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
         .arg("--log-file")
         .arg(&log_file)
         .arg("--shutdown-timeout-ms")
-        .arg("500")
+        .arg(TEST_SHUTDOWN_TIMEOUT_MS)
         .arg("--")
         .arg(&py)
         .arg(&script)
@@ -579,7 +571,7 @@ async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
     stdin.flush().await.expect("flush init");
 
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+    tokio::time::timeout(TEST_IO_TIMEOUT, stdout.read_line(&mut line))
         .await
         .expect("init reply timeout")
         .expect("read init");
@@ -606,7 +598,7 @@ async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
     stdin.flush().await.expect("flush echo");
 
     line.clear();
-    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+    tokio::time::timeout(TEST_IO_TIMEOUT, stdout.read_line(&mut line))
         .await
         .expect("echo reply timeout")
         .expect("read echo");
@@ -627,7 +619,7 @@ async fn windows_binary_handles_inbound_ctrl_break_cleanly_while_stdin_open() {
         std::io::Error::last_os_error()
     );
 
-    let status = tokio::time::timeout(Duration::from_secs(10), proxy.wait())
+    let status = tokio::time::timeout(TEST_IO_TIMEOUT, proxy.wait())
         .await
         .expect(
             "binary must exit promptly on inbound Ctrl-Break with stdin open",
@@ -702,7 +694,7 @@ proc = subprocess.Popen(
         bin_path,
         "--log-level", "info",
         "--log-file", log_path,
-        "--shutdown-timeout-ms", "500",
+        "--shutdown-timeout-ms", "2000",
         "--",
         py_path,
         script_path,
@@ -750,7 +742,7 @@ assert child_handle, f"OpenProcess failed for live child pid {child_pid}"
 try:
     sent = k32.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
     assert sent != 0, "GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) failed"
-    rc = proc.wait(timeout=10)
+    rc = proc.wait(timeout=20)
     proc.stdin.close()
     child_wait = k32.WaitForSingleObject(child_handle, 3000)
 finally:
@@ -765,7 +757,7 @@ with open(result_path, "w", encoding="utf-8") as fh:
     fs::write(&helper_script, helper_py).expect("write ctrl-c helper");
 
     let status = tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(30),
         Command::new(&py)
             .arg(&helper_script)
             .arg(bin)

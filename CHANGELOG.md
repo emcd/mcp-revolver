@@ -43,6 +43,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `--assign-envvar` names (case-sensitively on Unix and UTF-16 ordinal
   case-insensitively on Windows).
 
+### Fixed
+
+- Fixed intermittent macOS post-reap `kill(-pgid, 0)` `EPERM` races during
+  process-group teardown by observing `KERN_PROC_PGRP` drain while the unreaped
+  leader still pins the process group (bounded within half the remaining
+  teardown budget, failing closed to `Unknown` on error/cutoff/layout mismatch,
+  and keeping final `ESRCH`-only reap confirmation unchanged).
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

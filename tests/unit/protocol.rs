@@ -185,7 +185,16 @@ fn builds_restart_tool_schema_and_detects_collisions() {
         .expect("properties");
     assert!(full_props.contains_key("arguments"));
     assert!(full_props.contains_key("environment"));
-    assert!(full_props.contains_key("directory"));
+    assert_eq!(full_props["directory"]["type"], "string");
+
+    let dir_only =
+        build_restart_tool("restart_server", false, false, true, "srv");
+    let dir_props = dir_only["inputSchema"]["properties"]
+        .as_object()
+        .expect("properties");
+    assert!(!dir_props.contains_key("arguments"));
+    assert!(!dir_props.contains_key("environment"));
+    assert_eq!(dir_props["directory"]["type"], "string");
 
     let mut clean_page = json!({
         "jsonrpc": "2.0",
@@ -227,7 +236,8 @@ fn parses_restart_tool_input_and_roundtrips_frames() {
     let parsed = parse_restart_tool_input(&json!({
         "reason": "rebuilt binary",
         "arguments": ["--log-level", "debug"],
-        "environment": { "AGENTMUX_BUNDLE": "qa", "OLD_VAR": null }
+        "environment": { "AGENTMUX_BUNDLE": "qa", "OLD_VAR": null },
+        "directory": "../wt2"
     }))
     .expect("valid input");
     assert_eq!(parsed.reason.as_deref(), Some("rebuilt binary"));
@@ -235,13 +245,20 @@ fn parses_restart_tool_input_and_roundtrips_frames() {
         parsed.arguments,
         Some(vec!["--log-level".to_string(), "debug".to_string()])
     );
+    assert_eq!(parsed.directory.as_deref(), Some("../wt2"));
     let mut expected_env = BTreeMap::new();
     expected_env.insert("AGENTMUX_BUNDLE".to_string(), Some("qa".to_string()));
     expected_env.insert("OLD_VAR".to_string(), None);
     assert_eq!(parsed.environment, Some(expected_env));
 
+    let null_dir = parse_restart_tool_input(&json!({ "directory": null }))
+        .expect("null directory treated as omitted");
+    assert_eq!(null_dir.directory, None);
+
     assert!(parse_restart_tool_input(&json!({ "unknown": 1 })).is_err());
     assert!(parse_restart_tool_input(&json!({ "arguments": [123] })).is_err());
+    assert!(parse_restart_tool_input(&json!({ "directory": 123 })).is_err());
+    assert!(parse_restart_tool_input(&json!({ "directory": ["a"] })).is_err());
 
     let frame = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
     let encoded = encode_frame(&frame).expect("encode");

@@ -7,6 +7,7 @@ mod integration {
     mod inventory_and_policy;
     mod lifecycle_and_teardown;
     mod protocol_bridge;
+    mod runtime_cd;
     mod unconfirmed;
     #[cfg(windows)]
     mod windows_native;

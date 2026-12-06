@@ -169,20 +169,23 @@ fn augments_capabilities_and_checks_compatibility() {
 
 #[test]
 fn builds_restart_tool_schema_and_detects_collisions() {
-    let minimal = build_restart_tool("restart_server", false, false, "srv");
+    let minimal =
+        build_restart_tool("restart_server", false, false, false, "srv");
     let props = minimal["inputSchema"]["properties"]
         .as_object()
         .expect("properties");
     assert!(props.contains_key("reason"));
     assert!(!props.contains_key("arguments"));
     assert!(!props.contains_key("environment"));
+    assert!(!props.contains_key("directory"));
 
-    let full = build_restart_tool("restart_server", true, true, "srv");
+    let full = build_restart_tool("restart_server", true, true, true, "srv");
     let full_props = full["inputSchema"]["properties"]
         .as_object()
         .expect("properties");
     assert!(full_props.contains_key("arguments"));
     assert!(full_props.contains_key("environment"));
+    assert!(full_props.contains_key("directory"));
 
     let mut clean_page = json!({
         "jsonrpc": "2.0",

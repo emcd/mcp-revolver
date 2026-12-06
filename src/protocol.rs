@@ -569,6 +569,7 @@ pub fn build_restart_tool(
     tool_name: &str,
     allow_arguments: bool,
     allow_environment: bool,
+    allow_directory: bool,
     raw_command: &str,
 ) -> Value {
     let mut properties = Map::new();
@@ -596,6 +597,15 @@ pub fn build_restart_tool(
                 "type": "object",
                 "additionalProperties": { "type": ["string", "null"] },
                 "description": "Optional environment overrides (string assigns, null deletes) for this launch only; omit to use startup defaults."
+            }),
+        );
+    }
+    if allow_directory {
+        properties.insert(
+            "directory".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional working directory (relative to startup working directory or absolute) for this build and launch only; omit to use the startup working directory."
             }),
         );
     }
@@ -657,6 +667,8 @@ pub struct RestartToolInput {
     pub arguments: Option<Vec<String>>,
     /// Optional environment override/deletion map for this launch only.
     pub environment: Option<BTreeMap<String, Option<String>>>,
+    /// Optional working directory override for this build and launch only.
+    pub directory: Option<String>,
 }
 
 /// Parses and type-checks the `arguments` object of a `tools/call` targeting
@@ -738,6 +750,16 @@ pub fn parse_restart_tool_input(raw: &Value) -> Result<RestartToolInput> {
                         }
                     }
                     input.environment = Some(map);
+                }
+            },
+            "directory" => {
+                if !value.is_null() {
+                    let text = value.as_str().ok_or_else(|| {
+                        RevolverError::PolicyViolation(
+                            "'directory' must be a string".to_string(),
+                        )
+                    })?;
+                    input.directory = Some(text.to_string());
                 }
             },
             other => {

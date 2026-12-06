@@ -3,6 +3,7 @@
 //! inventory diff, and `list_changed` notification emission.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -53,6 +54,22 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 return;
             },
         };
+
+        let directory_overridden = input.directory.is_some();
+        let effective_cwd =
+            match self.config.resolve_directory(input.directory.as_deref()) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let resp = self.failure_response(
+                        id,
+                        "validation",
+                        &err.to_string(),
+                        None,
+                    );
+                    let _ = self.send_upstream(&resp).await;
+                    return;
+                },
+            };
 
         let resolved_args =
             match self.config.resolve_arguments(input.arguments.as_deref()) {
@@ -147,7 +164,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
 
         // Step 1: Optional pre-restart --build-with (live child untouched).
         let build_outcome = if let Some(cmd) = self.config.build_with.clone() {
-            let outcome = self.run_build_with_pump(&cmd).await;
+            let outcome = self.run_build_with_pump(&cmd, &effective_cwd).await;
             if let Some(pgid) = outcome.teardown_unconfirmed_pgid {
                 let reason =
                     outcome.teardown_reason.clone().unwrap_or_else(|| {
@@ -198,6 +215,27 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             BuildOutcome::skipped()
         };
 
+        // Post-build / pre-teardown executable selection and preflight:
+        // verify explicit relative commands before disrupting the live child.
+        let effective_command =
+            match self.config.resolve_command_for_directory(
+                &effective_cwd,
+                directory_overridden,
+            ) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.restart_in_progress = false;
+                    let resp = self.failure_response(
+                        id,
+                        "validation",
+                        &err.to_string(),
+                        Some(&build_outcome),
+                    );
+                    let _ = self.send_upstream(&resp).await;
+                    return;
+                },
+            };
+
         // Step 2: Fail pending client requests and tear down old child.
         self.fail_pending_client_requests("wrapped MCP server is restarting")
             .await;
@@ -239,14 +277,15 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             return;
         }
 
-        // Step 3: Spawn replacement child using pinned absolute executable.
+        // Step 3: Spawn replacement child using validated effective executable
+        // and working directory.
         #[cfg(windows)]
         let spawn_result = if let Some(ref env_utf16) = resolved_env_utf16 {
             self.runtime
                 .spawn_child_utf16(
-                    &self.config.resolved_command,
+                    &effective_command,
                     &resolved_args,
-                    &self.config.cwd,
+                    &effective_cwd,
                     env_utf16,
                     self.config.shutdown_timeout,
                 )
@@ -254,9 +293,9 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         } else {
             self.runtime
                 .spawn_child(
-                    &self.config.resolved_command,
+                    &effective_command,
                     &resolved_args,
-                    &self.config.cwd,
+                    &effective_cwd,
                     resolved_env.as_ref().expect("resolved_env present"),
                     self.config.shutdown_timeout,
                 )
@@ -266,9 +305,9 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         let spawn_result = self
             .runtime
             .spawn_child(
-                &self.config.resolved_command,
+                &effective_command,
                 &resolved_args,
-                &self.config.cwd,
+                &effective_cwd,
                 &resolved_env,
                 self.config.shutdown_timeout,
             )
@@ -461,6 +500,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         let mut payload = json!({
             "ok": true,
             "arguments": resolved_args,
+            "directory": effective_cwd.display().to_string(),
             "build": build_outcome,
             "backend": {
                 "restarted": true,
@@ -498,11 +538,15 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         self.deferred_client = kept;
     }
 
-    async fn run_build_with_pump(&mut self, command: &str) -> BuildOutcome {
+    async fn run_build_with_pump(
+        &mut self,
+        command: &str,
+        cwd: &Path,
+    ) -> BuildOutcome {
         let (cancel_tx, mut build_shutdown_rx) =
             tokio::sync::watch::channel(*self.shutdown_rx.borrow());
         let runtime = self.runtime.clone();
-        let cwd = self.config.cwd.clone();
+        let cwd = cwd.to_path_buf();
         let ambient_env = self.ambient_env.clone();
         #[cfg(windows)]
         let use_native_ambient = self.native_windows_ambient.is_some();

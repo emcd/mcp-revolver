@@ -622,6 +622,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             &self.config.tool_name,
             self.config.arguments_policy.is_enabled(),
             self.config.environment_policy.is_enabled(),
+            self.config.directory_policy.is_enabled(),
             &self.config.raw_command,
         )
     }

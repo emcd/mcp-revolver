@@ -7,8 +7,8 @@
 
 ## 2. Protocol Schema and Proxy Restart Integration
 
-- [ ] 2.1 Extend `RestartToolInput`, `parse_restart_tool_input`, and `build_restart_tool` in `src/protocol.rs` to expose optional `directory` (`string`) only when `--allow-cd` or `--cd-constraint` is enabled, treat `null` as omitted, and reject non-string types cleanly.
-- [ ] 2.2 Update `ProxyCoordinator::execute_restart_server` and `run_build_with_pump` in `src/proxy/restart.rs` (and `src/proxy.rs`) to validate runtime `directory` before `--build-with` or child teardown, run `--build-with` in the validated effective directory, select and preflight-validate explicit relative `<command>` after build and before stopping the live child (retaining startup path selection when `directory` is omitted/`null` and re-resolving when explicitly supplied, while keeping absolute/bare selection unchanged), spawn the replacement in the effective directory, and echo resolved `directory` in the success payload.
+- [x] 2.1 Extend `RestartToolInput`, `parse_restart_tool_input`, and `build_restart_tool` in `src/protocol.rs` to expose optional `directory` (`string`) only when `--allow-cd` or `--cd-constraint` is enabled, treat `null` as omitted, and reject non-string types cleanly.
+- [x] 2.2 Update `ProxyCoordinator::execute_restart_server` and `run_build_with_pump` in `src/proxy/restart.rs` (and `src/proxy.rs`) to validate runtime `directory` before `--build-with` or child teardown, run `--build-with` in the validated effective directory, select and preflight-validate explicit relative `<command>` after build and before stopping the live child (retaining startup path selection when `directory` is omitted/`null` and re-resolving when explicitly supplied, while keeping absolute/bare selection unchanged), spawn the replacement in the effective directory, and echo resolved `directory` in the success payload.
 
 ## 3. Unit and Integration Tests
 

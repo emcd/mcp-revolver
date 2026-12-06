@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines restart tool reservation, collision guards, optional pre-restart builds, stateless runtime argument and environment override policies, serialized restart readiness and compatibility verification, and identity-anchored Unix process-group and Windows Job Object ownership and bounded teardown.
+Defines restart tool reservation, collision guards, optional pre-restart builds, stateless runtime argument, environment, and working-directory override policies, serialized restart readiness and compatibility verification, and identity-anchored Unix process-group and Windows Job Object ownership and bounded teardown.
 
 ## Requirements
 
@@ -48,9 +48,9 @@ an empty child tool set).
 - **WHEN** the child's `tools/list` spans two pages (`page 1` with
   `nextCursor: "p2"` and `page 2` without `nextCursor`) with no collision
 - **THEN** the proxy injects `restart_server` (with optional `reason`, plus
-  `arguments: string[]` only when enabled and `environment` only when enabled)
-  on page 1 (`cursor` absent) and passes page 2 (`cursor: "p2"`) through
-  without duplicating `restart_server`
+  `arguments: string[]` only when enabled, `environment` only when enabled, and
+  `directory: string` only when enabled) on page 1 (`cursor` absent) and passes
+  page 2 (`cursor: "p2"`) through without duplicating `restart_server`
 
 #### Scenario: Collision on a later page blocks interception even before client `tools/list`
 - **WHEN** the child exposes a tool named `restart_server` on page 2 of
@@ -93,8 +93,10 @@ an empty child tool set).
 
 ### Requirement: Optional Pre-Restart Build Command
 The proxy SHALL execute `--build-with <COMMAND>` (when configured) in the
-resolved working directory in its own OS process isolation unit (Unix process
-group via `/bin/sh -c`; Windows private, non-inheritable Win32 Job Object with
+validated effective working directory for that restart (the validated runtime
+`directory` override when provided, or the resolved startup `-C`/`--cd`/`--cwd`
+when omitted) in its own OS process isolation unit (Unix process group via
+`/bin/sh -c`; Windows private, non-inheritable Win32 Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, never exposed/duplicated or placed in
 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, atomically associated at creation via
 `PROC_THREAD_ATTRIBUTE_JOB_LIST` — failing closed with typed launch refusal and
@@ -126,10 +128,19 @@ identity-anchored teardown on proxy shutdown), `restart_server` returns
 `isError: true` with `teardownUnconfirmed: true` and accurate
 `backend.running: true`, no further builds or child spawns are ever permitted,
 no stale signal or probe is sent to the retired build ID, and proxy shutdown
-exits `124`. Note: `--build-with` executes an operator-configured shell command
-(not a sandbox), and any client on the MCP connection may trigger it and
-receive the bounded `8 KiB` output tail, so operators must keep secrets out of
-build output/arguments and choose the build environment accordingly.
+exits `124`. On Windows, when `--build-with` is configured, the proxy MUST
+verify before launching `cmd.exe` (both at startup for `-C`/`--cd`/`--cwd` and
+in the `validation` phase for any runtime `directory`) that the canonicalized
+effective directory translates safely and exactly to a `cmd.exe`-compatible
+standard local drive path (no UNC paths, `< 248` UTF-16 code units, no
+`.`/`..` components, no trailing space/dot components, no reserved DOS device
+names, and canonical round-trip equality); if not, the proxy MUST fail closed
+before invoking `cmd.exe` and without stopping the live child rather than
+allowing `cmd.exe` to fall back to `%SystemRoot%`. Note: `--build-with`
+executes an operator-configured shell command (not a sandbox), and any client
+on the MCP connection may trigger it and receive the bounded `8 KiB` output
+tail, so operators must keep secrets out of build output/arguments and choose
+the build environment accordingly.
 
 #### Scenario: Failed build preserves running child
 - **WHEN** `--build-with` exits with status `1` during `restart_server`
@@ -144,10 +155,13 @@ build output/arguments and choose the build environment accordingly.
   Object, leaves the existing child running untouched, and returns
   `isError: true` reporting the build timeout
 
-#### Scenario: Successful build precedes child restart
-- **WHEN** `--build-with` exits with status `0` during `restart_server`
-- **THEN** the proxy confirms build cleanup, proceeds to tear down and respawn
-  the child, and returns `isError: false` with `build.ran: true`,
+#### Scenario: Successful build precedes child restart in effective directory
+- **WHEN** `--build-with` exits with status `0` during `restart_server` (with
+  or without a validated runtime `directory` override)
+- **THEN** `--build-with` executes with the effective directory as its working
+  directory, the proxy confirms build cleanup, validates the effective child
+  executable, proceeds to tear down and respawn the child in that same
+  effective directory, and returns `isError: false` with `build.ran: true`,
   `build.exitCode: 0`, and `backend.restarted: true`
 
 ### Requirement: Stateless Runtime Arguments Override and Boundary-Preserving Validation
@@ -336,6 +350,151 @@ ambient environment unchanged:
   `APP_MODE=test`, while `--build-with` continues to inherit the proxy's full
   ambient environment
 
+### Requirement: Stateless Runtime Working Directory Override and Canonical Constraint Enforcement
+The proxy SHALL keep runtime `directory` on the restart tool disabled by
+default and enable it only when `--allow-cd` or at least one
+`--cd-constraint <PATH>` is configured:
+- When disabled, any `restart_server` call supplying a non-null `directory`
+  SHALL fail in the `validation` phase (`isError: true`, explaining that
+  runtime `directory` requires `--allow-cd` or `--cd-constraint`) before
+  running `--build-with` or touching the live child.
+- When enabled and `directory` is omitted or `null`, the proxy SHALL use the
+  resolved startup working directory (`-C`/`--cd`/`--cwd`) for both
+  `--build-with` and the child (stateless; no sticky directory state across
+  restarts, and omitting `directory` is permitted even when the startup working
+  directory lies outside `--cd-constraint`).
+- When enabled and `directory` (`string`) is supplied, the proxy SHALL validate
+  it in the `validation` phase before running `--build-with` or touching the
+  live child:
+  - Reject empty strings, NUL (`0x00`) bytes, and (on Windows) ambiguous
+    drive-relative or drive-less root-relative paths (`C:foo`, `\foo`).
+  - Resolve relative `directory` values against the **fixed startup working
+    directory** (never against a prior restart's directory).
+  - Verify the path exists and is a directory, canonicalize it via
+    `std::fs::canonicalize`, and when `--cd-constraint` roots are configured,
+    require the canonicalized target to satisfy `Path::starts_with` against at
+    least one canonicalized constraint root (disjunction), preventing `..`
+    traversal and symlink escapes.
+  - On Windows, distinguish native PE child `cwd` support from `--build-with`
+    (`cmd.exe`) shell `cwd` support:
+    - When `--build-with` is configured, require the canonicalized effective
+      directory to translate safely and exactly to a `cmd.exe`-compatible
+      standard local drive path (local `\\?\X:\...` -> `X:\...`, `< 248` UTF-16
+      code units, no `.`/`..` or trailing space/dot components, no reserved DOS
+      device names, and `fs::canonicalize` round-trip equality); otherwise
+      reject fail-closed in the `validation` phase (`isError: true`, live child
+      untouched, `--build-with` not invoked).
+    - When `--build-with` is not configured, use the safely de-verbatimized
+      standard drive path when available and retain the canonical verbatim path
+      for native PE `CreateProcessW` launches otherwise.
+- After any `--build-with` succeeds and **before** stopping the live child:
+  - If `<command>` was an explicit relative path containing a path separator
+    (for example `./target/debug/my-server`), the proxy SHALL retain the
+    startup-selected path when `directory` is omitted or `null`, or re-resolve
+    `<command>` against the validated `directory` when an explicit runtime
+    `directory` override is supplied, and in **both** cases SHALL
+    preflight-validate that selected path under platform executable checks
+    (Unix magic/shebang + executable bit; Windows `.exe` + PE header) before
+    tearing down the live child, failing closed with `isError: true` and
+    leaving the live child untouched if missing or invalid. Operator-supplied
+    parent-traversing relative `<command>` paths (such as
+    `../shared/bin/server`) are permitted as operator-owned paths even when
+    resolving outside the selected `directory` or `--cd-constraint` root,
+    subject to the same executable validation.
+  - If `<command>` was an absolute path or a bare `PATH`-resolved name, the
+    proxy SHALL keep startup-pinned path selection unchanged (no re-resolution
+    against `directory`, preserving existing launch-time no-shell and PE
+    checks).
+- Trust boundary and validation-time scope: enabling `--allow-cd` or
+  `--cd-constraint` delegates initial execution-location selection to the MCP
+  client and therefore opts into trusting code, configuration, build files, and
+  relative script arguments loaded from allowed directories even when
+  `<command>` remains startup-pinned. `--cd-constraint` constrains only the
+  initial working directory at validation time (not all inputs that
+  `--build-with` or the child may read, and not a TOCTOU-free filesystem
+  sandbox against subsequent path or symlink mutations occurring during
+  `--build-with` or before child launch).
+- Raw-frame duplicate-key intake SHALL continue rejecting duplicate `directory`
+  keys inside `params.arguments` fail-closed while leaving the live child
+  untouched.
+
+#### Scenario: Runtime directory rejected when disabled by default
+- **WHEN** neither `--allow-cd` nor `--cd-constraint` is configured and a
+  client calls `restart_server` with `directory: "/tmp"`
+- **THEN** validation fails before `--build-with` or teardown, the running
+  child is untouched, and `restart_server` returns `isError: true`
+
+#### Scenario: Omitting directory reverts statelessly to startup working directory
+- **WHEN** `--allow-cd` is enabled, the client restarts once with
+  `directory: "../wt2"`, and later calls `restart_server` with `{}`
+- **THEN** the first restart runs in `../wt2` (relative to startup `cwd`) and
+  the second restart reverts to the startup `-C`/`--cd`/`--cwd` directory
+
+#### Scenario: Relative runtime directory resolves against fixed startup working directory
+- **WHEN** the proxy starts at `-C /work/repo --cd-constraint /work` and the
+  client calls `restart_server` with `directory: "../wt2"` twice in succession
+- **THEN** both restarts resolve `../wt2` against `/work/repo` (yielding
+  `/work/wt2` both times rather than chaining relative paths across restarts)
+
+#### Scenario: Symlink and parent-traversal escapes are rejected before build or teardown
+- **WHEN** `--cd-constraint /work/allowed` is configured and a client calls
+  `restart_server` with `directory: "../outside"` or with a symlink inside
+  `/work/allowed` whose target resolves outside `/work/allowed`
+- **THEN** canonicalized containment check rejects the call in the `validation`
+  phase, `--build-with` does not run, the running child is untouched, and
+  `restart_server` returns `isError: true`
+
+#### Scenario: Repeatable `--cd-constraint` permits disjunction across multiple roots
+- **WHEN** `--cd-constraint /work/root-a --cd-constraint /work/root-b` is
+  configured and a client calls `restart_server` with a directory under
+  `/work/root-b`
+- **THEN** validation succeeds and the replacement child runs in the requested
+  directory under `/work/root-b`
+
+#### Scenario: Explicit relative command re-resolves against runtime directory after build
+- **WHEN** the proxy starts with
+  `-C /work/main --cd-constraint /work --build-with '<build>' -- ./bin/server`
+  and the client calls `restart_server` with `directory: "../wt2"` where
+  `<build>` produces `/work/wt2/bin/server`
+- **THEN** `<build>` runs with working directory `/work/wt2`, the proxy
+  resolves and validates `/work/wt2/bin/server` after the build succeeds, tears
+  down the old child, spawns `/work/wt2/bin/server` in `/work/wt2`, and echoes
+  `/work/wt2` in `directory`
+
+#### Scenario: Invalidated startup-relative command preserves live child identically for omitted, null, and explicit startup directory
+- **WHEN** the proxy starts with `-C /work/main --allow-cd --build-with '<build>' -- ./bin/server`,
+  `<build>` exits `0` after removing or invalidating `/work/main/bin/server`,
+  and the client calls `restart_server` with `directory` omitted, with
+  `directory: null`, or with `directory: "/work/main"`
+- **THEN** in all three cases post-build preflight detects the invalid relative
+  executable before teardown, returns `isError: true` with
+  `backend.running: true`, and leaves the live child running with the same PID
+
+#### Scenario: Missing relative command in runtime directory preserves live child
+- **WHEN** the proxy starts with `-C /work/main --allow-cd -- ./bin/server` and
+  the client calls `restart_server` with `directory: "../empty-dir"` containing
+  no `./bin/server`
+- **THEN** pre-teardown executable validation fails with `isError: true`,
+  `backend.running: true`, and the existing child remains running with the same
+  PID
+
+#### Scenario: Bare PATH-resolved command stays startup-pinned across runtime directory switch
+- **WHEN** the proxy starts with bare command `python3` (or `python.exe` on
+  Windows) and `--allow-cd` and the client calls `restart_server` with
+  `directory: "../wt2"` containing a local `./python3` (or `./python.exe`)
+- **THEN** the replacement child still executes the startup-pinned `python3`
+  executable while running with working directory `../wt2`
+
+#### Scenario: Unsupported Windows build working directory fails closed before running `--build-with`
+- **WHEN** on Windows `--build-with` and `--allow-cd` (or `--cd-constraint`)
+  are configured and a client calls `restart_server` with an existing
+  directory whose canonical path cannot safely translate to an exact
+  `cmd.exe`-compatible local drive path (for example an overlong `>= 248`-char
+  directory path)
+- **THEN** validation fails closed (`isError: true`, `phase: "validation"`),
+  `--build-with` does not run, and the live child remains running with the same
+  PID
+
 ### Requirement: Serialized Restart Sequence, Readiness Gate, Tool Diff, and Notifications
 The proxy SHALL serialize restart operations so an overlapping `restart_server`
 call while a restart is already in progress returns `isError: true` immediately
@@ -364,17 +523,18 @@ failing phase. On success, the proxy SHALL compute `toolsAdded`,
 `toolsRemoved`, `toolCount`, and `baselineAvailable` over the full enumerated
 child tool-name set (excluding the restart tool), emit `list_changed`
 notifications according to `--notify-list-changed`, and return a structured
-JSON summary in the tool result.
+JSON summary in the tool result including resolved `arguments` and resolved
+`directory`.
 
-#### Scenario: Successful restart reports full-inventory tool delta and emits notifications
+#### Scenario: Successful restart reports full-inventory tool delta, resolved directory, and emits notifications
 - **WHEN** `restart_server` succeeds and the replacement's enumerated child
   tools change from `[alpha, beta]` to `[alpha, gamma]` with
   `--notify-list-changed auto`
 - **THEN** the proxy emits `notifications/tools/list_changed` (and
   `resources/list_changed` / `prompts/list_changed` if advertised by the child)
   and returns JSON containing `ok: true`, `baselineAvailable: true`,
-  `toolsAdded: ["gamma"]`, `toolsRemoved: ["beta"]`, `toolCount: 2`, and
-  resolved `arguments`
+  `toolsAdded: ["gamma"]`, `toolsRemoved: ["beta"]`, `toolCount: 2`,
+  resolved `arguments`, and resolved `directory`
 
 #### Scenario: Silent replacement child times out and transitions cleanly to Stopped
 - **WHEN** the old child is stopped during `restart_server` and the

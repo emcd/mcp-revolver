@@ -1,6 +1,7 @@
 //! CLI argument parsing, configuration validation, executable pinning,
 //! and runtime override policy enforcement.
 
+mod directory;
 mod policy;
 mod resolve;
 mod windows_env;
@@ -13,19 +14,27 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 
+pub use self::directory::validate_windows_cmd_safe_canonical_path;
+use self::directory::{
+    build_directory_policy, resolve_runtime_directory,
+    resolve_working_directory,
+};
 pub use self::policy::{
-    ArgumentsPolicy, EnvironmentPolicy, compile_full_match_regex,
-    is_valid_env_name, is_valid_env_value,
+    ArgumentsPolicy, DirectoryPolicy, EnvironmentPolicy,
+    compile_full_match_regex, is_valid_env_name, is_valid_env_value,
 };
 use self::policy::{
     build_arguments_policy, build_environment_policy,
     parse_startup_environment,
 };
+use self::resolve::{
+    ResolvedPrimaryCommand, resolve_and_preflight_relative_command,
+    resolve_primary_executable,
+};
 pub use self::resolve::{
     is_ambiguous_windows_relative_path, is_strictly_absolute_windows_path,
     resolve_windows_bare_candidate_name, verify_windows_pe_file,
 };
-use self::resolve::{resolve_primary_executable, resolve_working_directory};
 #[cfg(windows)]
 pub use self::windows_env::capture_native_windows_env;
 pub use self::windows_env::{
@@ -114,9 +123,19 @@ pub struct CliArgs {
     #[arg(long, allow_hyphen_values = true)]
     pub build_with: Option<String>,
 
-    /// Optional working directory (relative to current directory or absolute).
-    #[arg(long)]
+    /// Optional startup working directory (relative to current directory or
+    /// absolute).
+    #[arg(short = 'C', long = "cd", visible_alias = "cwd")]
     pub cwd: Option<PathBuf>,
+
+    /// Enables unconstrained runtime `directory` overrides on the restart tool.
+    #[arg(long, conflicts_with = "cd_constraints")]
+    pub allow_cd: bool,
+
+    /// Restricts runtime `directory` overrides to paths at or below at least
+    /// one constraint root (repeatable, disjunction).
+    #[arg(long = "cd-constraint", conflicts_with = "allow_cd")]
+    pub cd_constraints: Vec<PathBuf>,
 
     /// Full-match regex enabling and constraining runtime `arguments`.
     #[arg(
@@ -214,12 +233,20 @@ where
 pub struct ProxyConfig {
     /// Raw operator-supplied command string (for diagnostics).
     pub raw_command: String,
-    /// Pinned absolute path to the primary child executable.
+    /// Pinned absolute path to the primary child executable (or startup
+    /// resolution for an explicit relative command).
     pub resolved_command: PathBuf,
+    /// Preserved operator-supplied explicit relative command subpath (such as
+    /// `./target/debug/my-server`) when `<command>` contains a path separator
+    /// and is not absolute; `None` for absolute and bare `PATH` commands.
+    pub relative_command: Option<PathBuf>,
     /// Default startup arguments for the child process.
     pub default_args: Vec<String>,
-    /// Resolved working directory applied to `--build-with` and child spawns.
+    /// Resolved startup working directory applied to `--build-with` and child
+    /// spawns when no runtime `directory` override is supplied.
     pub cwd: PathBuf,
+    /// Runtime `directory` policy.
+    pub directory_policy: DirectoryPolicy,
     /// Injected MCP restart tool name.
     pub tool_name: String,
     /// Optional operator pre-restart shell command.
@@ -329,7 +356,14 @@ impl ProxyConfig {
                 ));
             }
         }
-        let cwd = resolve_working_directory(base_cwd, cli.cwd.as_deref())?;
+        let require_windows_cmd_safe = cli.build_with.is_some();
+        let cwd = resolve_working_directory(
+            base_cwd,
+            cli.cwd.as_deref(),
+            require_windows_cmd_safe,
+        )?;
+        let directory_policy =
+            build_directory_policy(cli.allow_cd, &cli.cd_constraints, &cwd)?;
         let arguments_policy =
             build_arguments_policy(cli.allow_arguments, cli.arguments_regex)?;
         let environment_policy = build_environment_policy(
@@ -349,15 +383,19 @@ impl ProxyConfig {
             assign_envvars.get("PATH").map(|v| OsStr::new(v.as_str()))
         };
         let startup_path = assigned_path.or(ambient_path);
-        let resolved_command =
-            resolve_primary_executable(raw_command, &cwd, startup_path)?;
+        let ResolvedPrimaryCommand {
+            resolved_command,
+            relative_command,
+        } = resolve_primary_executable(raw_command, &cwd, startup_path)?;
         let clear_environment =
             cli.clear_environment || !inherit_envvars.is_empty();
         Ok(Self {
             raw_command: raw_command.clone(),
             resolved_command,
+            relative_command,
             default_args: default_args.to_vec(),
             cwd,
+            directory_policy,
             tool_name: cli.tool_name,
             build_with: cli.build_with,
             arguments_policy,
@@ -373,6 +411,65 @@ impl ProxyConfig {
             startup_timeout: Duration::from_millis(cli.startup_timeout_ms),
             build_timeout: Duration::from_millis(cli.build_timeout_ms),
         })
+    }
+
+    /// Resolves and authorizes the effective working directory for a restart.
+    ///
+    /// When `runtime_dir` is `None`, returns the resolved startup working
+    /// directory statelessly (without re-checking `--cd-constraint`). When
+    /// `Some(raw)` is supplied, enforces `--allow-cd` / `--cd-constraint`,
+    /// resolves relative paths against the fixed startup working directory,
+    /// canonicalizes before containment checks, and on Windows enforces exact
+    /// `cmd.exe` working-directory translation when `--build-with` is
+    /// configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevolverError::PolicyViolation`] if runtime directory
+    /// overrides are disabled, the path is invalid or missing, canonical
+    /// containment fails, or Windows `--build-with` cannot safely run in the
+    /// directory.
+    pub fn resolve_directory(
+        &self,
+        runtime_dir: Option<&str>,
+    ) -> Result<PathBuf> {
+        resolve_runtime_directory(
+            &self.directory_policy,
+            &self.cwd,
+            runtime_dir,
+            self.build_with.is_some(),
+        )
+    }
+
+    /// Selects and preflight-validates the primary child executable for a
+    /// restart after any `--build-with` completes and before stopping the live
+    /// child.
+    ///
+    /// - For absolute and bare `PATH`-resolved commands (`relative_command` is
+    ///   `None`), returns the startup-pinned `resolved_command` unchanged.
+    /// - For explicit relative commands (`relative_command` is `Some(rel)`),
+    ///   retains `resolved_command` when `directory_overridden` is `false`
+    ///   (omitted or `null` `directory`) or resolves `rel` against
+    ///   `effective_cwd` when `directory_overridden` is `true`, and runs
+    ///   platform executable preflight on that selected path in both cases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RevolverError::InvalidExecutable`] when the selected relative
+    /// executable is missing, not executable, or fails platform magic / PE
+    /// header verification.
+    pub fn resolve_command_for_directory(
+        &self,
+        effective_cwd: &Path,
+        directory_overridden: bool,
+    ) -> Result<PathBuf> {
+        resolve_and_preflight_relative_command(
+            &self.raw_command,
+            &self.resolved_command,
+            self.relative_command.as_deref(),
+            effective_cwd,
+            directory_overridden,
+        )
     }
 
     /// Resolves and authorizes the argument vector for a child launch.
@@ -467,10 +564,12 @@ fn validate_platform_overrides(cli: &CliArgs) -> Result<()> {
             || cli.arguments_regex.is_some()
             || cli.allow_envvar_assignment
             || cli.envvar_regex.is_some()
+            || cli.allow_cd
+            || !cli.cd_constraints.is_empty()
         {
             return Err(RevolverError::InvalidConfig(
-                "runtime argument and environment overrides are only \
-                 supported on Unix and Windows platforms"
+                "runtime argument, environment, and directory overrides are \
+                 only supported on Unix and Windows platforms"
                     .to_string(),
             ));
         }

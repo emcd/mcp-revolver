@@ -1,4 +1,5 @@
-//! Working directory resolution and startup primary executable pinning.
+//! Startup primary executable pinning and explicit relative command
+//! resolution.
 
 use std::env;
 use std::ffi::OsStr;
@@ -6,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
+use super::directory::apply_relative_components;
 use crate::error::{Result, RevolverError};
 
 /// Maximum `e_lfanew` offset accepted by the diagnostic PE header preflight
@@ -17,40 +19,20 @@ const MAX_PE_HEADER_OFFSET: u64 = 16 * 1024 * 1024;
 const DISALLOWED_WINDOWS_EXTENSIONS: &[&str] =
     &["bat", "cmd", "pif", "ps1", "vbs", "js"];
 
-pub(super) fn resolve_working_directory(
-    base_cwd: &Path,
-    supplied: Option<&Path>,
-) -> Result<PathBuf> {
-    let candidate = match supplied {
-        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
-        Some(dir) => base_cwd.join(dir),
-        None => base_cwd.to_path_buf(),
-    };
-    let metadata = fs::metadata(&candidate).map_err(|err| {
-        RevolverError::InvalidWorkingDirectory {
-            path: candidate.clone(),
-            reason: err.to_string(),
-        }
-    })?;
-    if !metadata.is_dir() {
-        return Err(RevolverError::InvalidWorkingDirectory {
-            path: candidate,
-            reason: "path is not a directory".to_string(),
-        });
-    }
-    fs::canonicalize(&candidate).map_err(|err| {
-        RevolverError::InvalidWorkingDirectory {
-            path: candidate,
-            reason: err.to_string(),
-        }
-    })
+pub(super) struct ResolvedPrimaryCommand {
+    /// Startup-resolved absolute executable path.
+    pub(super) resolved_command: PathBuf,
+    /// Preserved operator-supplied explicit relative subpath (containing a
+    /// path separator) when `<command>` is neither absolute nor a bare `PATH`
+    /// name.
+    pub(super) relative_command: Option<PathBuf>,
 }
 
 pub(super) fn resolve_primary_executable(
     command: &str,
     cwd: &Path,
     startup_path: Option<&OsStr>,
-) -> Result<PathBuf> {
+) -> Result<ResolvedPrimaryCommand> {
     if command.is_empty() || command.contains('\0') {
         return Err(RevolverError::InvalidExecutable {
             command: command.to_string(),
@@ -72,15 +54,20 @@ pub(super) fn resolve_primary_executable(
     let has_separator = command.contains('/')
         || (cfg!(windows)
             && (command.contains('\\') || has_windows_drive_prefix(command)));
-    let candidate = if has_separator {
-        let joined = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
+    let (candidate, relative_command) = if has_separator {
+        if raw_path.is_absolute() {
+            (normalize_absolute_path(raw_path), None)
         } else {
-            cwd.join(raw_path)
-        };
-        normalize_absolute_path(&joined)
+            (
+                apply_relative_components(
+                    &normalize_absolute_path(cwd),
+                    raw_path,
+                ),
+                Some(raw_path.to_path_buf()),
+            )
+        }
     } else {
-        search_in_startup_path(command, cwd, startup_path)?
+        (search_in_startup_path(command, cwd, startup_path)?, None)
     };
     if !candidate.is_absolute() {
         return Err(RevolverError::InvalidExecutable {
@@ -92,6 +79,37 @@ pub(super) fn resolve_primary_executable(
         });
     }
     verify_executable_file(command, &candidate)?;
+    Ok(ResolvedPrimaryCommand {
+        resolved_command: candidate,
+        relative_command,
+    })
+}
+
+pub(super) fn resolve_and_preflight_relative_command(
+    raw_command: &str,
+    startup_resolved: &Path,
+    relative_command: Option<&Path>,
+    effective_cwd: &Path,
+    directory_overridden: bool,
+) -> Result<PathBuf> {
+    let Some(rel) = relative_command else {
+        return Ok(startup_resolved.to_path_buf());
+    };
+    let candidate = if directory_overridden {
+        apply_relative_components(&normalize_absolute_path(effective_cwd), rel)
+    } else {
+        startup_resolved.to_path_buf()
+    };
+    if !candidate.is_absolute() {
+        return Err(RevolverError::InvalidExecutable {
+            command: raw_command.to_string(),
+            reason: format!(
+                "resolved executable '{}' is not strictly absolute",
+                candidate.display()
+            ),
+        });
+    }
+    verify_executable_file(raw_command, &candidate)?;
     Ok(candidate)
 }
 
@@ -135,7 +153,7 @@ pub fn is_strictly_absolute_windows_path(raw: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn is_ambiguous_windows_path_entry(path: &Path) -> bool {
+pub(super) fn is_ambiguous_windows_path_entry(path: &Path) -> bool {
     if path.is_absolute() {
         return false;
     }

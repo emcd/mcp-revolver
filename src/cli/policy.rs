@@ -1,6 +1,7 @@
 //! Runtime argument and environment override policies and validators.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use regex::{Regex, RegexBuilder};
 
@@ -55,6 +56,27 @@ pub enum EnvironmentPolicy {
 
 impl EnvironmentPolicy {
     /// Reports whether runtime `environment` overrides are enabled.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+/// Policy governing runtime `directory` overrides on `restart_server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryPolicy {
+    /// Rejects runtime `directory` overrides.
+    Disabled,
+    /// Accepts any valid existing directory.
+    Unconstrained,
+    /// Restricts runtime `directory` to existing directories whose canonical
+    /// path satisfies `Path::starts_with` against at least one canonicalized
+    /// constraint root (disjunction).
+    Constrained(Vec<PathBuf>),
+}
+
+impl DirectoryPolicy {
+    /// Reports whether runtime `directory` overrides are enabled.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         !matches!(self, Self::Disabled)

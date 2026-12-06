@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
 ### Added
 
 - Renamed the startup working directory option to `-C` / `--cd <DIR>` while

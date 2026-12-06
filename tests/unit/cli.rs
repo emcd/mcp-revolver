@@ -156,7 +156,16 @@ fn resolves_relative_cwd_and_rejects_missing_cwd() {
     let config =
         ProxyConfig::from_cli_with_context(cli, tmp.path(), &BTreeMap::new())
             .expect("valid relative cwd");
-    assert_eq!(config.cwd, fs::canonicalize(&sub).expect("canon"));
+    assert_eq!(
+        fs::canonicalize(&config.cwd).expect("canon config.cwd"),
+        fs::canonicalize(&sub).expect("canon sub")
+    );
+    #[cfg(windows)]
+    assert!(
+        !config.cwd.to_string_lossy().starts_with(r"\\?\"),
+        "safe local Windows cwd should be de-verbatimized: {}",
+        config.cwd.display()
+    );
     assert_eq!(config.resolved_command, config.cwd.join(expected_name));
 
     let missing_cli = parse_cli_args([

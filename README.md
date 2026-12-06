@@ -26,10 +26,10 @@ SDK coupling, it stays protocol-version agnostic and bridges both SEP-2575
 - **Optional pre-restart builds (`--build-with`):** Rebuilds before stopping
   the live child; build failures or timeouts leave the running server untouched
   and return a bounded 8 KiB output tail.
-- **Flexible runtime overrides:** Optionally pass stateless `arguments` or
-  `environment` overrides per `restart_server` call (unconstrained or guarded
-  by regular expressions), reverting automatically to startup defaults when
-  omitted.
+- **Flexible runtime overrides:** Optionally pass stateless `arguments`,
+  `environment`, or `directory` overrides per `restart_server` call
+  (unconstrained or guarded by regular expressions / canonical `--cd-constraint`
+  roots), reverting automatically to startup defaults when omitted.
 
 ## Installation 📦
 
@@ -81,11 +81,15 @@ Configure in an MCP client (e.g., `.mcp.json`):
 }
 ```
 
-Allow regex-constrained runtime `arguments` and `environment` overrides on
-`restart_server`:
+Allow regex-constrained runtime `arguments`, `environment`, and canonical
+`--cd-constraint`-bounded `directory` overrides on `restart_server` (for
+example, switching across sibling git worktrees):
 
 ```sh
 mcp-revolver \
+  -C /work/repo-main \
+  --cd-constraint /work \
+  --build-with 'cargo build' \
   --arguments-regex '--log-level (debug|info|warn)' \
   --inherit-envvar PATH \
   --assign-envvar RUST_LOG=info \
@@ -93,17 +97,20 @@ mcp-revolver \
   -- ./target/debug/my-mcp-server --log-level info
 ```
 
-For full client configurations, `--cwd` usage, `restart_server` JSON
-request/response examples, SEP-2575 bridging behavior, exit codes, and library
-embedding details, see [documentation/usage.md](documentation/usage.md).
+For full client configurations, `-C`/`--cd`/`--cwd` and `--cd-constraint`
+usage, `restart_server` JSON request/response examples, SEP-2575 bridging
+behavior, exit codes, and library embedding details, see
+[documentation/usage.md](documentation/usage.md).
 
 ## CLI Options
 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--tool-name <NAME>` | `restart_server` | Name of the injected restart tool (collision-checked across full paginated `tools/list`). |
-| `--build-with <COMMAND>` | none | Shell command run in `--cwd` (ambient env) before stopping the live child. |
-| `--cwd <DIR>` | current dir | Working directory (relative or absolute) for `--build-with` and the child process. |
+| `--build-with <COMMAND>` | none | Shell command run in the effective working directory (ambient env) before stopping the live child. |
+| `-C, --cd <DIR>` | current dir | Startup working directory (relative or absolute) for `--build-with` and the child process (`--cwd` accepted as a visible alias). |
+| `--allow-cd` | `false` | Enables unconstrained runtime `directory` overrides on the restart tool. Mutually exclusive with `--cd-constraint`. |
+| `--cd-constraint <PATH>` | none (repeatable) | Enables runtime `directory` overrides restricted to paths canonicalizing at or below at least one constraint root (disjunction; relative roots resolve against `-C`/`--cd`). Mutually exclusive with `--allow-cd`. |
 | `--arguments-regex <PATTERN>` | none | Enables/validates runtime `arguments` via full-match regex with token boundary pre-check. Mutually exclusive with `--allow-arguments`. |
 | `--allow-arguments` | `false` | Enables unconstrained runtime `arguments` overrides. Mutually exclusive with `--arguments-regex`. |
 | `--clear-environment` | `false` | Starts the child from an empty base environment instead of inheriting ambient env. |
@@ -135,7 +142,7 @@ whether to adopt an existing proxy or build a raw JSON-RPC relay in Rust.
 | **Protocol handling** | Raw JSON-RPC 2.0 (no MCP SDK) | TypeScript MCP SDK | Minimal JS/TS relay | Native stdio supervisor |
 | **SEP-2575 `server/discover`** | Adaptive (`auto` / `passthrough` / `reject`) + legacy fallback | No (1.1.5) | No | No |
 | **Pre-restart builds** | Built-in `--build-with` (preserves live child on failure) | External | External | External |
-| **Runtime overrides** | Stateless `arguments` & `environment` (regex or allow) | Static launch | Static launch | Static launch |
+| **Runtime overrides** | Stateless `arguments`, `environment` & `directory` (guarded or allow) | Static launch | Static launch | Static launch |
 | **Process teardown** | Identity-anchored Unix process-group & Windows Job Object teardown | Child kill | Child kill | Supervised kill (`sitter_kill`) |
 | **Extra modes** | Proxy-only | Proxy + `inspect` CLI | Proxy / watcher | Control tools (`sitter_status`, `sitter_child_stderr`) |
 | **Maintenance / fit** | Actively maintained; Linux, macOS & Windows (x86_64 & arm64) | Dormant since 1.1.5; breaks on newer MCP SDKs | Minimal 0.1.0 prototype | Active, but no `linux-arm64` binaries |

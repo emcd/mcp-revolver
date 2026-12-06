@@ -17,5 +17,5 @@
 
 ## 4. Documentation and Local Verification
 
-- [ ] 4.1 Update `README.md`, `documentation/usage.md`, and `CHANGELOG.md` (`[Unreleased]`) to document `-C`/`--cd`/`--cwd`, `--allow-cd`, `--cd-constraint`, runtime `directory` behavior, relative `<command>` resolution, and any library API signature updates.
-- [ ] 4.2 Run local validation (`cargo fmt --check`, Linux & Windows MSVC clippy `-D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo nextest`, doctests, `linecheck`, and `openspec validate --all --strict`) and verify all checks pass.
+- [x] 4.1 Update `README.md`, `documentation/usage.md`, and `CHANGELOG.md` (`[Unreleased]`) to document `-C`/`--cd`/`--cwd`, `--allow-cd`, `--cd-constraint`, runtime `directory` behavior, relative `<command>` resolution, and any library API signature updates.
+- [x] 4.2 Run local validation (`cargo fmt --check`, Linux & Windows MSVC clippy `-D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo nextest`, doctests, `linecheck`, and `openspec validate --all --strict`) and verify all checks pass.

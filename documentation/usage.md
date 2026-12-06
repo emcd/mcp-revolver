@@ -18,7 +18,7 @@ drops into any stdio MCP client configuration.
     "my-rust-mcp": {
       "command": "mcp-revolver",
       "args": [
-        "--cwd", "/path/to/my-rust-mcp",
+        "-C", "/path/to/my-rust-mcp",
         "--build-with", "cargo build",
         "--log-level", "info",
         "--log-file", "/tmp/mcp-revolver.log",
@@ -39,7 +39,7 @@ drops into any stdio MCP client configuration.
     "my-py-mcp": {
       "command": "mcp-revolver",
       "args": [
-        "--cwd", "/path/to/my-py-mcp",
+        "--cd", "/path/to/my-py-mcp",
         "--build-with", "uv sync --frozen",
         "--",
         ".venv/bin/my-py-mcp"
@@ -52,7 +52,8 @@ drops into any stdio MCP client configuration.
 > **Note:** Both `mcp-revolver [OPTIONS] -- <CMD> [ARGS...]` and the explicit
 > `mcp-revolver proxy [OPTIONS] -- <CMD> [ARGS...]` alias are accepted, so
 > existing `reloaderoo proxy -- ...` entries migrate by swapping the binary
-> name.
+> name. Startup working directory accepts `-C`, `--cd`, or the backwards-compatible
+> visible alias `--cwd`.
 
 ## Pre-Restart Builds (`--build-with`)
 
@@ -60,19 +61,30 @@ When `--build-with <COMMAND>` is configured:
 
 1. `mcp-revolver` runs `<COMMAND>` via `/bin/sh -c` on Unix or pinned system
    `cmd.exe /d /s /c` (resolved from `GetSystemDirectoryW` + `\cmd.exe`, never
-   runtime `PATH`) on Windows in `--cwd`, using the proxy's **native ambient
-   environment** unchanged (not the child's scrubbed environment), with `stdin`
-   redirected to `/dev/null` (Unix) or `NUL` (Windows).
-2. Combined build `stdout` and `stderr` are captured into a bounded **8 KiB
+   runtime `PATH`) on Windows in the **effective working directory** for that
+   restart (the validated runtime `directory` override when supplied, or the
+   resolved startup `-C`/`--cd`/`--cwd` otherwise), using the proxy's **native
+   ambient environment** unchanged (not the child's scrubbed environment), with
+   `stdin` redirected to `/dev/null` (Unix) or `NUL` (Windows).
+2. On Windows, when `--build-with` is configured, both startup `-C`/`--cd`/`--cwd`
+   and runtime `directory` must translate safely and exactly from canonical
+   `\\?\X:\...` to a standard `cmd.exe`-compatible local drive path (`X:\...`,
+   `< 248` UTF-16 code units, no UNC paths, no `.`/`..` or trailing space/dot
+   segments, no reserved DOS device names, and `fs::canonicalize` round-trip
+   equality). Unsupported paths fail closed before launching `cmd.exe` and
+   without stopping the live child, preventing `cmd.exe` from silently falling
+   back to `%SystemRoot%`.
+3. Combined build `stdout` and `stderr` are captured into a bounded **8 KiB
    tail** (never written to proxy `stdout`).
-3. The build runs in its own Unix process group or private Win32 Job Object
+4. The build runs in its own Unix process group or private Win32 Job Object
    under `--build-timeout-ms` (default `120000` ms) and is cancellable on proxy
    shutdown.
-4. If the build exits non-zero or times out, the build process group is swept
+5. If the build exits non-zero or times out, the build process group is swept
    cleanly, the **existing live child remains untouched**, and `restart_server`
    returns `isError: true` with `build.exitCode`, `build.timedOut`, and
    `build.outputTail`.
-5. Only after the build exits `0` with confirmed group cleanup does
+6. Only after the build exits `0` with confirmed group cleanup (and any
+   explicit relative `<COMMAND>` passes post-build executable preflight) does
    `mcp-revolver` tear down the old child and spawn the replacement.
 
 > **Trust boundary:** `--build-with` runs an operator-configured shell command
@@ -80,11 +92,12 @@ When `--build-with <COMMAND>` is configured:
 > `restart_server` and read the bounded 8 KiB output tail. Keep secrets out of
 > build commands and build output.
 
-## Runtime Overrides (`arguments` & `environment`)
+## Runtime Overrides (`arguments`, `environment` & `directory`)
 
-Both runtime `arguments` and runtime `environment` on `restart_server` are
-**disabled by default** and **stateless**: omitting them on a subsequent
-`restart_server` call reverts to the original startup defaults.
+Runtime `arguments`, `environment`, and `directory` on `restart_server` are
+all **disabled by default** and **stateless**: omitting them (or passing
+`null`) on a subsequent `restart_server` call reverts to the original startup
+defaults.
 
 ### Arguments Policy
 
@@ -158,10 +171,75 @@ assignments, and runtime overrides:
      all equivalent spellings — prefer explicit name-prefix allowlists (e.g.,
      `^APP_.*$`, or `(?i)^APP_.*$` when accepting case variants).
 
-Example combining hermetic child env with constrained runtime overrides:
+### Working Directory Policy (`directory`)
+
+Runtime `directory` lets a client switch working directories on `restart_server`
+(for example, moving between sibling git worktrees) without restarting the
+proxy session:
+
+- **Disabled by default:** Unless `--allow-cd` or `--cd-constraint <PATH>` is
+  configured, `directory` is omitted from the `restart_server` schema and any
+  call supplying a non-null `directory` fails in `validation` before
+  `--build-with` or child teardown.
+- **`--cd-constraint <PATH>` (repeatable, mutually exclusive with `--allow-cd`):**
+  - Restricts runtime `directory` overrides to existing directories whose
+    canonicalized path (`std::fs::canonicalize`) satisfies component-wise
+    `Path::starts_with` against at least one canonicalized constraint root
+    (disjunction), blocking `..` traversal and symlink escapes.
+  - Relative `--cd-constraint` values (such as `--cd-constraint .` or
+    `--cd-constraint ..`) resolve against the resolved startup `-C`/`--cd`/`--cwd`
+    directory and are validated/canonicalized at startup.
+  - `--cd-constraint` is a **runtime-only** boundary (symmetric with
+    `--arguments-regex` and `--envvar-regex`): the startup `-C`/`--cd`/`--cwd`
+    directory itself is not required to lie inside `--cd-constraint`, and
+    omitting `directory` (or passing `null`) always reverts statelessly to the
+    startup working directory.
+- **`--allow-cd` (mutually exclusive with `--cd-constraint`):** Enables
+  unconstrained runtime `directory` overrides to any existing directory.
+- **Stateless relative resolution & input checks:** Relative runtime `directory`
+  values always resolve against the **fixed startup working directory** (never
+  chaining across restarts). Empty strings, NUL bytes, non-directory paths,
+  duplicate raw-frame `directory` keys, and (on Windows) ambiguous
+  drive-relative / root-relative paths (`C:foo`, `\foo`) fail closed in
+  `validation` before `--build-with` or teardown.
+- **Explicit relative `<COMMAND>` vs. pinned commands:**
+  - Absolute `<COMMAND>` paths and bare `PATH`-resolved names (for example
+    `python3` or `cargo`) stay permanently startup-pinned across directory
+    switches.
+  - Explicit relative `<COMMAND>` paths containing a path separator (for
+    example `./target/debug/my-server` or `../shared/bin/server`) retain the
+    startup-selected path when `directory` is omitted or `null`, or re-resolve
+    against the validated runtime `directory` when explicitly supplied. In
+    **both** cases, the selected executable is preflight-validated **after**
+    any `--build-with` succeeds and **before** stopping the live child, leaving
+    the live child untouched if missing or invalid. Operator-supplied
+    parent-traversing relative commands (such as `../shared/bin/server`) remain
+    permitted even outside the selected directory or `--cd-constraint` root,
+    subject to the same executable checks.
+- **Windows `cmd.exe` vs. native PE child `cwd`:** When `--build-with` is
+  configured on Windows, unsupported shell directories (UNC paths, `>= 248`
+  UTF-16 code units, reserved DOS device names, trailing space/dot segments)
+  fail closed at startup and runtime before `cmd.exe` runs or the live child is
+  stopped. When `--build-with` is not configured, native PE children use the
+  safely de-verbatimized drive path when available and retain the canonical
+  verbatim path otherwise.
+- **Trust boundary & validation-time scope:** Enabling `--allow-cd` or
+  `--cd-constraint` delegates initial execution-location selection to the MCP
+  client and therefore opts into trusting code, configuration, build files, and
+  relative script arguments loaded from allowed directories even when
+  `<COMMAND>` remains startup-pinned. `--cd-constraint` validates only the
+  initial working directory at validation time (it is not a filesystem sandbox
+  or TOCTOU lock against concurrent path or symlink mutations during
+  `--build-with`).
+
+Example combining worktree switching, hermetic child env, and constrained
+runtime overrides:
 
 ```sh
 mcp-revolver \
+  -C /work/repo-main \
+  --cd-constraint /work \
+  --build-with 'cargo build' \
   --clear-environment \
   --inherit-envvar PATH \
   --inherit-envvar HOME \
@@ -184,6 +262,7 @@ Request:
     "name": "restart_server",
     "arguments": {
       "reason": "rebuild after editing handler",
+      "directory": "../repo-wt2",
       "arguments": ["--verbose"],
       "environment": {
         "APP_TRACE": "1",
@@ -201,6 +280,7 @@ Successful response (`result.content[0].text` contains pretty-printed JSON):
   "ok": true,
   "reason": "rebuild after editing handler",
   "arguments": ["--verbose"],
+  "directory": "/work/repo-wt2",
   "build": {
     "ran": true,
     "exitCode": 0,
@@ -349,7 +429,7 @@ recover explicitly via `restart_server`.
 | --- | --- |
 | `0` | Clean termination (upstream `stdin` EOF, Unix `SIGINT`/`SIGTERM`/`SIGHUP`, or Windows inbound `Ctrl-C`/`Ctrl-Break` with confirmed teardown and drained `stdout`). |
 | `1` | Runtime error (for example an oversized upstream `stdin` frame or async runtime initialization failure). |
-| `2` | Startup configuration/validation failure (bad flags, missing `-- <command>`, invalid regex, missing `--cwd`, or `SIGCHLD` setup failure). |
+| `2` | Startup configuration/validation failure (bad flags, missing `-- <command>`, invalid regex, invalid `-C`/`--cd`/`--cwd` or `--cd-constraint`, unsupported Windows `--build-with` working directory, or `SIGCHLD` setup failure). |
 | `124` | Terminal `TeardownUnconfirmed` latched for a child or build group, or upstream `stdout` drain stalled past `--shutdown-timeout-ms`. |
 
 ## Library Embedding Host Preconditions

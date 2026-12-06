@@ -7,6 +7,41 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Renamed the startup working directory option to `-C` / `--cd <DIR>` while
+  retaining `--cwd <DIR>` as a visible backwards-compatible alias.
+- Added opt-in, stateless runtime working directory switching via mutually
+  exclusive `--allow-cd` and repeatable `--cd-constraint <PATH>` (disjunction of
+  canonicalized roots; relative roots resolve against resolved `-C`/`--cd`),
+  exposing optional `directory: string` on `restart_server` only when enabled,
+  resolving relative values against the fixed startup working directory,
+  rejecting `..` traversal, symlink escapes, empty/NUL/ambiguous Windows
+  drive-relative paths, and duplicate raw-frame `directory` keys before
+  `--build-with` or child teardown, and echoing resolved `directory` in
+  successful restart payloads.
+- Added post-build / pre-teardown executable selection and platform preflight
+  for explicit relative `<command>` paths (retaining startup path selection when
+  `directory` is omitted or `null` and re-resolving against `directory` when
+  explicitly supplied, preserving the live child on failure while keeping
+  absolute and bare `PATH`-resolved commands permanently startup-pinned).
+- Added Windows `cmd.exe` working-directory compatibility verification
+  (`validate_windows_cmd_safe_canonical_path` / round-trip de-verbatimization),
+  failing closed at startup and runtime before launching `cmd.exe` or tearing
+  down the live child when `--build-with` is configured with an unsupported
+  shell path (UNC, `>= 248` UTF-16 code units, reserved DOS device names, or
+  trailing space/dot segments), while allowing native PE child launches without
+  `--build-with` to retain canonical verbatim paths.
+- Added `DirectoryPolicy`, `ProxyConfig::resolve_directory`,
+  `ProxyConfig::resolve_command_for_directory`, and
+  `validate_windows_cmd_safe_canonical_path` to `mcp_revolver::cli`.
+
+### Changed
+
+- Pre-1.0 library API: `mcp_revolver::protocol::build_restart_tool` now accepts
+  `allow_directory: bool`, and `CliArgs`, `ProxyConfig`, and `RestartToolInput`
+  include runtime directory policy/override fields.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use tracing::{debug, error, info, warn};
 
 use super::inventory::{
-    observe_client_stateless_meta, select_stateless_protocol_version,
+    StatelessRequestMeta, extract_operational_stateless_meta,
+    record_confirmed_stateless_version, select_stateless_protocol_version,
 };
 use super::{
     ActiveChild, ChildStdoutEvent, ClientInput, PendingClientEntry,
@@ -47,7 +48,8 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                                 ToolReservation::Unverified
                             )
                         {
-                            let _ = self.ensure_live_tool_reservation().await;
+                            let _ =
+                                self.ensure_live_tool_reservation(None).await;
                         }
                     },
                     Err(err) => {
@@ -92,6 +94,14 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     debug!(?id, "dropping response for untracked request id");
                     return false;
                 };
+                if msg.get("result").is_some()
+                    && let Some(ver) = entry.stateless_version.as_deref()
+                {
+                    record_confirmed_stateless_version(
+                        &mut self.handshake,
+                        ver,
+                    );
+                }
                 match entry.kind {
                     PendingClientKind::Discover { raw_request } => {
                         self.handle_discover_response(raw_request, msg).await
@@ -303,7 +313,6 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             return;
         }
         let msg = frame.value;
-        observe_client_stateless_meta(&mut self.handshake, &msg);
         match classify_client_message(&msg) {
             ClientMessageKind::Discover { id } => {
                 self.handle_client_discover(id, msg).await;
@@ -323,7 +332,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 if self.has_live_child()
                     && matches!(self.reservation, ToolReservation::Unverified)
                 {
-                    let _ = self.ensure_live_tool_reservation().await;
+                    let _ = self.ensure_live_tool_reservation(None).await;
                 }
             },
             ClientMessageKind::ToolsList { id, has_cursor } => {
@@ -335,7 +344,14 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 arguments,
             } => {
                 if tool_name == self.config.tool_name {
-                    self.handle_restart_tool_call(id, arguments).await;
+                    let trigger_meta =
+                        extract_operational_stateless_meta(&msg);
+                    self.handle_restart_tool_call(
+                        id,
+                        arguments,
+                        trigger_meta.as_ref(),
+                    )
+                    .await;
                 } else {
                     self.forward_client_request(
                         id,
@@ -437,16 +453,21 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
 
         if !has_cursor
             && matches!(self.reservation, ToolReservation::Unverified)
-            && let Err(reason) = self.ensure_live_tool_reservation().await
         {
-            let code = if self.has_live_child() {
-                ERR_INTERNAL
-            } else {
-                ERR_SERVER
-            };
-            let err = build_error_response(id, code, reason);
-            let _ = self.send_upstream(&err).await;
-            return;
+            let trigger_meta = extract_operational_stateless_meta(&msg);
+            if let Err(reason) = self
+                .ensure_live_tool_reservation(trigger_meta.as_ref())
+                .await
+            {
+                let code = if self.has_live_child() {
+                    ERR_INTERNAL
+                } else {
+                    ERR_SERVER
+                };
+                let err = build_error_response(id, code, reason);
+                let _ = self.send_upstream(&err).await;
+                return;
+            }
         }
 
         self.forward_client_request(
@@ -457,7 +478,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         .await;
     }
 
-    async fn handle_restart_tool_call(&mut self, id: Value, arguments: Value) {
+    async fn handle_restart_tool_call(
+        &mut self,
+        id: Value,
+        arguments: Value,
+        trigger_meta: Option<&StatelessRequestMeta>,
+    ) {
         if self.restart_in_progress {
             let resp = self.concurrent_restart_response(id);
             let _ = self.send_upstream(&resp).await;
@@ -478,13 +504,15 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
         if self.has_live_child()
             && matches!(self.reservation, ToolReservation::Unverified)
-            && let Err(reason) = self.ensure_live_tool_reservation().await
+            && let Err(reason) =
+                self.ensure_live_tool_reservation(trigger_meta).await
         {
             let err = build_error_response(id, ERR_INTERNAL, reason);
             let _ = self.send_upstream(&err).await;
             return;
         }
-        self.execute_restart_server(id, arguments).await;
+        self.execute_restart_server(id, arguments, trigger_meta)
+            .await;
     }
 
     pub(super) fn concurrent_restart_response(&self, id: Value) -> Value {
@@ -547,25 +575,45 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             return;
         };
 
+        let stateless_version = extract_operational_stateless_meta(&msg)
+            .map(|m| m.protocol_version);
         let deadline = Instant::now() + self.config.shutdown_timeout;
         match self.write_live_child_frame(&msg, deadline).await {
             WriteOutcome::Ok => {
-                self.pending_client
-                    .insert(key, PendingClientEntry { id, kind });
+                self.pending_client.insert(
+                    key,
+                    PendingClientEntry {
+                        id,
+                        kind,
+                        stateless_version,
+                    },
+                );
             },
             WriteOutcome::Shutdown => {},
             WriteOutcome::TimedOut => {
                 warn!(
                     "child stdin write timed out; tearing down wedged child"
                 );
-                self.pending_client
-                    .insert(key, PendingClientEntry { id, kind });
+                self.pending_client.insert(
+                    key,
+                    PendingClientEntry {
+                        id,
+                        kind,
+                        stateless_version,
+                    },
+                );
                 self.handle_unexpected_child_exit(false).await;
             },
             WriteOutcome::Broken(err) => {
                 warn!(%err, "failed writing request to child stdin");
-                self.pending_client
-                    .insert(key, PendingClientEntry { id, kind });
+                self.pending_client.insert(
+                    key,
+                    PendingClientEntry {
+                        id,
+                        kind,
+                        stateless_version,
+                    },
+                );
                 self.handle_unexpected_child_exit(false).await;
             },
         }
@@ -669,6 +717,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 other_entries.push(PendingClientEntry {
                     id,
                     kind: PendingClientKind::Passthrough,
+                    stateless_version: None,
                 });
             }
         }

@@ -465,12 +465,20 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
     assert_eq!(restart_body["toolsRemoved"], json!(["beta"]));
 
     // Inspect the replacement child's observed internal tools/list log.
+    let valid_call_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
     client
         .send(&json!({
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": { "name": "echo_info", "arguments": {} }
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": valid_call_meta
+            }
         }))
         .await;
     let (_, info_resp) = client.recv_until_id(&json!(4)).await;
@@ -506,10 +514,204 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
             "per-request progressToken must not leak into internal scans: {meta}"
         );
     }
+
+    // Negative control 1: an unrelated rejected request carrying an unsupported
+    // version ("2099-01-01") must NOT poison later proxy-owned internal scans.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .await;
+    let (_, bad_ver_resp) = client.recv_until_id(&json!(5)).await;
+    assert_eq!(
+        bad_ver_resp["error"]["code"], -32602,
+        "unsupported version request must be rejected by strict server: \
+         {bad_ver_resp}"
+    );
+
+    // Negative control 2: a subsequent restart omitting clientInfo must NOT
+    // inherit stale clientInfo from earlier requests, and must carry its own
+    // coherent capabilities across all paginated pages.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "sampling": {}
+                    }
+                }
+            }
+        }))
+        .await;
+    let (_, r2_resp) = client.recv_until_id(&json!(6)).await;
+    let (is_err, r2_body) = parse_tool_result(&r2_resp);
+    assert!(!is_err, "restart omitting clientInfo failed: {r2_body}");
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": valid_call_meta
+            }
+        }))
+        .await;
+    let (_, info2_resp) = client.recv_until_id(&json!(7)).await;
+    let (_, info2_body) = parse_tool_result(&info2_resp);
+    let r2_internal: Vec<&Value> = info2_body["toolsListLog"]
+        .as_array()
+        .expect("toolsListLog")
+        .iter()
+        .filter(|e| e["isInternal"] == json!(true))
+        .collect();
+    assert_eq!(r2_internal.len(), 2);
+    for entry in r2_internal {
+        let meta = &entry["meta"];
+        assert_eq!(
+            meta["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            json!({ "sampling": {} })
+        );
+        assert!(
+            meta.get("io.modelcontextprotocol/clientInfo").is_none(),
+            "stale clientInfo must not carry over when omitted: {meta}"
+        );
+    }
+
+    // Negative control 3: an incomplete _meta (protocolVersion only, omitting
+    // clientCapabilities and clientInfo) must fall back to empty capabilities
+    // {} and never inherit stale capabilities from prior requests.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }
+        }))
+        .await;
+    let (_, r3_resp) = client.recv_until_id(&json!(8)).await;
+    let (is_err, r3_body) = parse_tool_result(&r3_resp);
+    assert!(!is_err, "restart with incomplete _meta failed: {r3_body}");
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": valid_call_meta
+            }
+        }))
+        .await;
+    let (_, info3_resp) = client.recv_until_id(&json!(9)).await;
+    let (_, info3_body) = parse_tool_result(&info3_resp);
+    let r3_internal: Vec<&Value> = info3_body["toolsListLog"]
+        .as_array()
+        .expect("toolsListLog")
+        .iter()
+        .filter(|e| e["isInternal"] == json!(true))
+        .collect();
+    assert_eq!(r3_internal.len(), 2);
+    for entry in r3_internal {
+        let meta = &entry["meta"];
+        assert_eq!(
+            meta["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            json!({})
+        );
+        assert!(meta.get("io.modelcontextprotocol/clientInfo").is_none());
+    }
+
+    // Negative control 4: a restart without any _meta at all (after the earlier
+    // rejected 2099-01-01 request) must use the minimal discovery fallback
+    // ("2026-07-28" + empty capabilities {}) and succeed cleanly.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, r4_resp) = client.recv_until_id(&json!(10)).await;
+    let (is_err, r4_body) = parse_tool_result(&r4_resp);
+    assert!(
+        !is_err,
+        "no-_meta restart after rejected request failed: {r4_body}"
+    );
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": valid_call_meta
+            }
+        }))
+        .await;
+    let (_, info4_resp) = client.recv_until_id(&json!(11)).await;
+    let (_, info4_body) = parse_tool_result(&info4_resp);
+    let r4_internal: Vec<&Value> = info4_body["toolsListLog"]
+        .as_array()
+        .expect("toolsListLog")
+        .iter()
+        .filter(|e| e["isInternal"] == json!(true))
+        .collect();
+    assert_eq!(r4_internal.len(), 2);
+    for entry in r4_internal {
+        let meta = &entry["meta"];
+        assert_eq!(
+            meta["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            json!({})
+        );
+        assert!(meta.get("io.modelcontextprotocol/clientInfo").is_none());
+    }
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);
 
     // Part 2: Direct stateless client calling tools/list WITHOUT server/discover
-    // still passes strict _meta validation using the inbound request's _meta.
+    // establishes child-confirmed version from accepted requests, ignores a
+    // rejected unsupported-version request, and succeeds on a later no-_meta
+    // restart with minimal empty capabilities and no stale clientInfo.
     let mut direct = TestClient::spawn(config, ambient);
     direct
         .send(&json!({
@@ -519,7 +721,13 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
             "params": {
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "roots": {}
+                    },
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "direct-client",
+                        "version": "0.1"
+                    },
                     "progressToken": "direct-tok"
                 }
             }
@@ -537,6 +745,74 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert!(direct_names.contains(&"restart_server"));
+
+    // Rejected unsupported-version request in no-discover mode must NOT poison
+    // the child-confirmed version.
+    direct
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .await;
+    let (_, direct_bad) = direct.recv_until_id(&json!(2)).await;
+    assert_eq!(direct_bad["error"]["code"], -32602);
+
+    // Subsequent no-_meta restart uses confirmed "2026-07-28" + empty {} caps
+    // (no stale roots or direct-client clientInfo).
+    direct
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, direct_restart) = direct.recv_until_id(&json!(3)).await;
+    let (is_err, dr_body) = parse_tool_result(&direct_restart);
+    assert!(!is_err, "direct no-_meta restart failed: {dr_body}");
+
+    direct
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "echo_info",
+                "arguments": {},
+                "_meta": valid_call_meta
+            }
+        }))
+        .await;
+    let (_, dr_info_resp) = direct.recv_until_id(&json!(4)).await;
+    let (_, dr_info) = parse_tool_result(&dr_info_resp);
+    let dr_internal: Vec<&Value> = dr_info["toolsListLog"]
+        .as_array()
+        .expect("toolsListLog")
+        .iter()
+        .filter(|e| e["isInternal"] == json!(true))
+        .collect();
+    assert_eq!(dr_internal.len(), 2);
+    for entry in dr_internal {
+        let meta = &entry["meta"];
+        assert_eq!(
+            meta["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            json!({})
+        );
+        assert!(meta.get("io.modelcontextprotocol/clientInfo").is_none());
+    }
     assert_eq!(direct.close_eof().await, ProxyExitCode::OK);
 }
 

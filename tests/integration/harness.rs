@@ -572,6 +572,37 @@ for raw in sys.stdin:
         continue
 
     if method == "tools/call":
+        if state.get("strictStatelessMeta"):
+            meta = params.get("_meta")
+            missing = []
+            ver = (
+                meta.get("io.modelcontextprotocol/protocolVersion")
+                if isinstance(meta, dict)
+                else None
+            )
+            caps = (
+                meta.get("io.modelcontextprotocol/clientCapabilities")
+                if isinstance(meta, dict)
+                else None
+            )
+            supported = state.get("supportedVersions", [])
+            if not isinstance(ver, str) or not ver or (
+                supported and ver not in supported
+            ):
+                missing.append("io.modelcontextprotocol/protocolVersion")
+            if not isinstance(caps, dict):
+                missing.append("io.modelcontextprotocol/clientCapabilities")
+            if missing:
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "request _meta is missing or has malformed required fields: "
+                        + ", ".join(missing),
+                    },
+                })
+                continue
         name = params.get("name")
         if name == "echo_info":
             payload = {

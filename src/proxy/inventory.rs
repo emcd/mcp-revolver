@@ -41,6 +41,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
     /// `self.last_verified_tools` only on an un-invalidated scan.
     pub(super) async fn ensure_live_tool_reservation(
         &mut self,
+        trigger_meta: Option<&StatelessRequestMeta>,
     ) -> std::result::Result<(), String> {
         if self.handshake.child_advertised_tools == Some(false) {
             let empty = BTreeSet::new();
@@ -52,7 +53,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         }
 
         let deadline = Instant::now() + self.config.startup_timeout;
-        match self.scan_live_child_tools(deadline).await {
+        match self.scan_live_child_tools(trigger_meta, deadline).await {
             ScanOutcome::Clean(tools) => {
                 self.reservation = ToolReservation::Reserved {
                     child_tools: tools.clone(),
@@ -98,6 +99,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         &mut self,
         candidate: &mut ActiveChild,
         candidate_advertised_tools: Option<bool>,
+        trigger_meta: Option<&StatelessRequestMeta>,
         deadline: Instant,
     ) -> ScanOutcome {
         if candidate_advertised_tools == Some(false) {
@@ -106,7 +108,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         for _attempt in 0..MAX_SCAN_ATTEMPTS {
             let scan_epoch = self.tool_inventory_epoch;
             match self
-                .scan_candidate_once(candidate, scan_epoch, deadline)
+                .scan_candidate_once(
+                    candidate,
+                    trigger_meta,
+                    scan_epoch,
+                    deadline,
+                )
                 .await
             {
                 SingleScan::Retry => {
@@ -128,11 +135,15 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
 
     async fn scan_live_child_tools(
         &mut self,
+        trigger_meta: Option<&StatelessRequestMeta>,
         deadline: Instant,
     ) -> ScanOutcome {
         for _attempt in 0..MAX_SCAN_ATTEMPTS {
             let scan_epoch = self.tool_inventory_epoch;
-            match self.scan_live_once(scan_epoch, deadline).await {
+            match self
+                .scan_live_once(trigger_meta, scan_epoch, deadline)
+                .await
+            {
                 SingleScan::Retry => {
                     if Instant::now() >= deadline {
                         return ScanOutcome::Unverifiable(
@@ -152,9 +163,13 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
 
     async fn scan_live_once(
         &mut self,
+        trigger_meta: Option<&StatelessRequestMeta>,
         scan_epoch: u64,
         deadline: Instant,
     ) -> SingleScan {
+        // Freeze one coherent _meta context for every page of this scan.
+        let scan_meta =
+            resolve_scan_stateless_meta(&self.handshake, trigger_meta);
         let mut seen_cursors = HashSet::<String>::new();
         let mut collected = BTreeSet::<String>::new();
         let mut cursor: Option<String> = None;
@@ -172,11 +187,10 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             let active_ids = self.active_client_id_set();
             let (internal_key, internal_id) =
                 self.internal_ids.allocate(&active_ids);
-            let meta = effective_stateless_tools_list_meta(&self.handshake);
             let req = build_tools_list_request(
                 internal_id,
                 cursor.as_deref(),
-                meta.as_ref(),
+                scan_meta.as_ref(),
             );
 
             match self.write_live_child_frame(&req, deadline).await {
@@ -235,6 +249,16 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     if self.tool_inventory_epoch != scan_epoch {
                         return SingleScan::Retry;
                     }
+                    if let Some(ver) = scan_meta
+                        .as_ref()
+                        .and_then(|m| m.get(MCP_META_PROTOCOL_VERSION))
+                        .and_then(Value::as_str)
+                    {
+                        record_confirmed_stateless_version(
+                            &mut self.handshake,
+                            ver,
+                        );
+                    }
                     return SingleScan::Done(ScanOutcome::Clean(collected));
                 },
                 PageStep::Collision => {
@@ -255,9 +279,13 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
     async fn scan_candidate_once(
         &mut self,
         candidate: &mut ActiveChild,
+        trigger_meta: Option<&StatelessRequestMeta>,
         scan_epoch: u64,
         deadline: Instant,
     ) -> SingleScan {
+        // Freeze one coherent _meta context for every page of this scan.
+        let scan_meta =
+            resolve_scan_stateless_meta(&self.handshake, trigger_meta);
         let mut seen_cursors = HashSet::<String>::new();
         let mut collected = BTreeSet::<String>::new();
         let mut cursor: Option<String> = None;
@@ -275,11 +303,10 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             let active_ids = self.active_client_id_set();
             let (internal_key, internal_id) =
                 self.internal_ids.allocate(&active_ids);
-            let meta = effective_stateless_tools_list_meta(&self.handshake);
             let req = build_tools_list_request(
                 internal_id,
                 cursor.as_deref(),
-                meta.as_ref(),
+                scan_meta.as_ref(),
             );
             match candidate
                 .write_frame_until(&req, deadline, &mut self.shutdown_rx)
@@ -339,6 +366,16 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 PageStep::Finished => {
                     if self.tool_inventory_epoch != scan_epoch {
                         return SingleScan::Retry;
+                    }
+                    if let Some(ver) = scan_meta
+                        .as_ref()
+                        .and_then(|m| m.get(MCP_META_PROTOCOL_VERSION))
+                        .and_then(Value::as_str)
+                    {
+                        record_confirmed_stateless_version(
+                            &mut self.handshake,
+                            ver,
+                        );
                     }
                     return SingleScan::Done(ScanOutcome::Clean(collected));
                 },
@@ -619,52 +656,64 @@ enum PageStep {
     Error(String),
 }
 
-/// Captures SEP-2575 stateless session metadata fields from an inbound client
-/// JSON-RPC request's `params._meta`, ignoring per-request keys such as
-/// `progressToken`.
-///
-/// For `server/discover`, `protocolVersion` is treated only as a preference
-/// negotiated against `result.supportedVersions` via
-/// [`select_stateless_protocol_version`], so an unsupported probe version never
-/// overwrites the active stateless protocol version.
-pub(super) fn observe_client_stateless_meta(
-    handshake: &mut HandshakeState,
+/// Coherent SEP-2575 stateless metadata extracted from a single client
+/// operational request (never merged across unrelated requests).
+#[derive(Debug, Clone)]
+pub(super) struct StatelessRequestMeta {
+    pub(super) protocol_version: String,
+    pub(super) client_capabilities: Option<Value>,
+    pub(super) client_info: Option<Value>,
+}
+
+/// Extracts SEP-2575 stateless session-context metadata from a single inbound
+/// operational client request (`method != "server/discover"`), ignoring
+/// per-request keys such as `progressToken`.
+pub(super) fn extract_operational_stateless_meta(
     msg: &Value,
-) {
-    let Some(method) = msg.get("method").and_then(Value::as_str) else {
-        return;
-    };
-    let Some(meta) = msg
+) -> Option<StatelessRequestMeta> {
+    let method = msg.get("method").and_then(Value::as_str)?;
+    if method == "server/discover" {
+        return None;
+    }
+    let meta = msg
         .get("params")
         .and_then(|p| p.get("_meta"))
-        .and_then(Value::as_object)
-    else {
+        .and_then(Value::as_object)?;
+    let protocol_version = meta
+        .get(MCP_META_PROTOCOL_VERSION)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let client_capabilities = meta
+        .get(MCP_META_CLIENT_CAPABILITIES)
+        .filter(|v| v.is_object())
+        .cloned();
+    let client_info = meta
+        .get(MCP_META_CLIENT_INFO)
+        .filter(|v| v.is_object())
+        .cloned();
+    Some(StatelessRequestMeta {
+        protocol_version,
+        client_capabilities,
+        client_info,
+    })
+}
+
+/// Records a child-accepted stateless protocol version in `handshake`,
+/// ignoring stateful sessions and versions outside known discovery support.
+pub(super) fn record_confirmed_stateless_version(
+    handshake: &mut HandshakeState,
+    version: &str,
+) {
+    if version.is_empty() || handshake.protocol == SessionProtocol::Stateful {
         return;
-    };
-    if method != "server/discover"
-        && let Some(ver) =
-            meta.get(MCP_META_PROTOCOL_VERSION).and_then(Value::as_str)
-        && !ver.is_empty()
-    {
-        handshake.stateless_meta.insert(
-            MCP_META_PROTOCOL_VERSION.to_string(),
-            Value::String(ver.to_string()),
-        );
     }
-    if let Some(caps) = meta.get(MCP_META_CLIENT_CAPABILITIES)
-        && caps.is_object()
+    if let Some(supported) = handshake.initial_supported_versions.as_ref()
+        && !supported.contains(version)
     {
-        handshake
-            .stateless_meta
-            .insert(MCP_META_CLIENT_CAPABILITIES.to_string(), caps.clone());
+        return;
     }
-    if let Some(info) = meta.get(MCP_META_CLIENT_INFO)
-        && info.is_object()
-    {
-        handshake
-            .stateless_meta
-            .insert(MCP_META_CLIENT_INFO.to_string(), info.clone());
-    }
+    handshake.confirmed_stateless_version = Some(version.to_string());
 }
 
 /// Chooses the fallback stateless protocol version from a `server/discover`
@@ -694,38 +743,62 @@ pub(super) fn select_stateless_protocol_version(
     requested.map(ToString::to_string)
 }
 
-fn effective_stateless_tools_list_meta(
+/// Builds a single coherent `_meta` object for one paginated internal
+/// `tools/list` scan.
+///
+/// - Stateful (`initialize`) sessions never attach unsolicited `_meta`.
+/// - When the triggering operational request supplies a `protocolVersion` that
+///   is not known-unsupported by discovery, its own atomic fields are used
+///   (defaulting omitted `clientCapabilities` to `{}` and never inheriting
+///   `clientInfo` or capabilities from earlier unrelated requests).
+/// - Otherwise, falls back to a minimal proxy-owned context derived from
+///   `server/discover` or a previously child-accepted stateless version with
+///   empty `clientCapabilities: {}`.
+fn resolve_scan_stateless_meta(
     handshake: &HandshakeState,
+    trigger: Option<&StatelessRequestMeta>,
 ) -> Option<Value> {
-    match handshake.protocol {
-        SessionProtocol::Stateful => None,
-        SessionProtocol::Stateless => {
-            let mut meta = handshake.stateless_meta.clone();
-            if !meta.contains_key(MCP_META_PROTOCOL_VERSION)
-                && let Some(ver) =
-                    handshake.preferred_stateless_version.as_ref()
-            {
-                meta.insert(
-                    MCP_META_PROTOCOL_VERSION.to_string(),
-                    Value::String(ver.clone()),
-                );
-            }
-            meta.entry(MCP_META_CLIENT_CAPABILITIES.to_string())
-                .or_insert_with(|| json!({}));
-            Some(Value::Object(meta))
-        },
-        SessionProtocol::Unknown => {
-            if handshake.stateless_meta.is_empty() {
-                return None;
-            }
-            let mut meta = handshake.stateless_meta.clone();
-            if meta.contains_key(MCP_META_PROTOCOL_VERSION) {
-                meta.entry(MCP_META_CLIENT_CAPABILITIES.to_string())
-                    .or_insert_with(|| json!({}));
-            }
-            Some(Value::Object(meta))
-        },
+    if handshake.protocol == SessionProtocol::Stateful {
+        return None;
     }
+    if let Some(req_meta) = trigger {
+        let known_unsupported =
+            handshake.initial_supported_versions.as_ref().is_some_and(
+                |supported| !supported.contains(&req_meta.protocol_version),
+            );
+        if !known_unsupported {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                MCP_META_PROTOCOL_VERSION.to_string(),
+                Value::String(req_meta.protocol_version.clone()),
+            );
+            map.insert(
+                MCP_META_CLIENT_CAPABILITIES.to_string(),
+                req_meta
+                    .client_capabilities
+                    .clone()
+                    .unwrap_or_else(|| json!({})),
+            );
+            if let Some(info) = req_meta.client_info.as_ref() {
+                map.insert(MCP_META_CLIENT_INFO.to_string(), info.clone());
+            }
+            return Some(Value::Object(map));
+        }
+    }
+    let fallback_version = match handshake.protocol {
+        SessionProtocol::Stateless => handshake
+            .preferred_stateless_version
+            .as_ref()
+            .or(handshake.confirmed_stateless_version.as_ref()),
+        SessionProtocol::Unknown => {
+            handshake.confirmed_stateless_version.as_ref()
+        },
+        SessionProtocol::Stateful => None,
+    }?;
+    Some(json!({
+        MCP_META_PROTOCOL_VERSION: fallback_version,
+        MCP_META_CLIENT_CAPABILITIES: {},
+    }))
 }
 
 fn build_tools_list_request(

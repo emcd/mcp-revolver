@@ -489,7 +489,7 @@ pub(super) struct HandshakeState {
     pub(super) discover_request: Option<Value>,
     pub(super) initial_supported_versions: Option<BTreeSet<String>>,
     pub(super) preferred_stateless_version: Option<String>,
-    pub(super) stateless_meta: serde_json::Map<String, Value>,
+    pub(super) confirmed_stateless_version: Option<String>,
     pub(super) advertised_capabilities: Option<Value>,
     pub(super) child_advertised_tools: Option<bool>,
 }
@@ -513,6 +513,7 @@ pub(super) enum PendingClientKind {
 pub(super) struct PendingClientEntry {
     pub(super) id: Value,
     pub(super) kind: PendingClientKind,
+    pub(super) stateless_version: Option<String>,
 }
 
 pub(super) struct ActiveChild {

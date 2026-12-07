@@ -9,7 +9,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tracing::{error, info};
 
-use super::inventory::ScanOutcome;
+use super::inventory::{ScanOutcome, StatelessRequestMeta};
 use super::{
     ActiveChild, ClientInput, ProxyCoordinator, ProxyRuntime, ToolReservation,
     UnconfirmedRecord,
@@ -29,6 +29,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         &mut self,
         id: Value,
         raw_arguments: Value,
+        trigger_meta: Option<&StatelessRequestMeta>,
     ) {
         if let Some(rec) = self.active_unconfirmed().cloned() {
             let resp = self.unconfirmed_refusal_response(
@@ -395,6 +396,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             .scan_candidate_tools(
                 &mut candidate,
                 candidate_has_tools,
+                trigger_meta,
                 deadline,
             )
             .await

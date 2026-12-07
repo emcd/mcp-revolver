@@ -10,13 +10,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Fixed
 
 - Fixed SEP-2575 stateless MCP `tools/list` inventory scans returning JSON-RPC
-  `-32602` on strict stateless servers by caching client
-  `io.modelcontextprotocol/protocolVersion`,
-  `io.modelcontextprotocol/clientCapabilities`, and
-  `io.modelcontextprotocol/clientInfo` metadata (plus preferred
-  `server/discover` protocol version fallback) and attaching `params._meta` to
-  internal `tools/list` pages without leaking per-request keys like
-  `progressToken` or altering stateful `initialize` sessions.
+  `-32602` on strict stateless servers by deriving a single coherent
+  per-scan `params._meta` (`io.modelcontextprotocol/protocolVersion`,
+  `io.modelcontextprotocol/clientCapabilities`, and optional
+  `io.modelcontextprotocol/clientInfo` from the triggering operational request,
+  or minimal discovery/child-accepted version with empty capabilities `{}`),
+  preventing rejected/unsupported versions or omitted fields from poisoning
+  later scans, without leaking per-request keys like `progressToken` or
+  altering stateful `initialize` sessions.
 
 ## [0.3.0] - 2026-12-06
 

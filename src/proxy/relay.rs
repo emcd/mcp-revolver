@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tracing::{debug, error, info, warn};
 
+use super::inventory::{
+    observe_client_stateless_meta, select_stateless_protocol_version,
+};
 use super::{
     ActiveChild, ChildStdoutEvent, ClientInput, PendingClientEntry,
     PendingClientKind, ProxyCoordinator, ProxyRuntime, SessionProtocol,
@@ -137,10 +140,15 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         if msg.get("result").is_some() {
             let child_has_tools = raw_capabilities_has_tools(&msg);
             let supported = extract_supported_versions(&msg);
+            let preferred_version = select_stateless_protocol_version(
+                &raw_request,
+                supported.as_ref(),
+            );
             let effective_caps = augment_response_capabilities(&mut msg);
             self.handshake.protocol = SessionProtocol::Stateless;
             self.handshake.discover_request = Some(raw_request);
             self.handshake.initial_supported_versions = supported;
+            self.handshake.preferred_stateless_version = preferred_version;
             self.handshake.advertised_capabilities = effective_caps;
             self.handshake.child_advertised_tools = Some(child_has_tools);
             let _ = self.send_upstream(&msg).await;
@@ -295,6 +303,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             return;
         }
         let msg = frame.value;
+        observe_client_stateless_meta(&mut self.handshake, &msg);
         match classify_client_message(&msg) {
             ClientMessageKind::Discover { id } => {
                 self.handle_client_discover(id, msg).await;

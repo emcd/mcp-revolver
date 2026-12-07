@@ -151,6 +151,19 @@ async fn stateful_initialize_relay_restart_and_compatibility_rejection() {
     let (_, info2) = parse_tool_result(&info2_resp);
     assert_ne!(info2["pid"].as_i64().expect("pid2"), pid1);
     assert_eq!(info2["initParams"]["protocolVersion"], "2025-03-26");
+    let stateful_internal_metas: Vec<&Value> = info2["toolsListLog"]
+        .as_array()
+        .expect("toolsListLog")
+        .iter()
+        .filter(|e| e["isInternal"] == json!(true))
+        .map(|e| &e["meta"])
+        .collect();
+    assert!(
+        !stateful_internal_metas.is_empty()
+            && stateful_internal_metas.iter().all(|m| m.is_null()),
+        "stateful internal tools/list must not attach unsolicited _meta: \
+         {stateful_internal_metas:?}"
+    );
     assert_eq!(info2["initializedReceived"], true);
 
     // Reject replacement negotiating a different protocolVersion.
@@ -333,6 +346,198 @@ async fn stateless_discover_relay_restart_and_supported_versions_regression() {
     );
 
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+}
+
+#[tokio::test]
+async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_direct_and_restart()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    let mut state = default_state();
+    state["strictStatelessMeta"] = json!(true);
+    state["supportedVersions"] = json!(["2025-11-25", "2026-07-28"]);
+    state["pages"] = json!([["echo_info", "alpha"], ["beta"]]);
+    state["capabilities"] = json!({
+        "tools": {},
+        "resources": { "subscribe": true }
+    });
+    write_state(&state_file, &state);
+
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+    let config = build_config(
+        &[
+            "mcp-revolver",
+            "--shutdown-timeout-ms",
+            TEST_SHUTDOWN_TIMEOUT_MS,
+            "--startup-timeout-ms",
+            TEST_STARTUP_TIMEOUT_MS,
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+
+    // Part 1: server/discover with an unsupported preferred probe version
+    // ("2026-09-01") must fall back to newest supported version ("2026-07-28")
+    // and attach clientCapabilities: {} on every paginated internal tools/list.
+    let mut client = TestClient::spawn(config.clone(), ambient.clone());
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-09-01"
+                }
+            }
+        }))
+        .await;
+    let (_, disc) = client.recv_until_id(&json!(1)).await;
+    assert_eq!(disc["result"]["capabilities"]["tools"]["listChanged"], true);
+
+    // Client sends tools/list carrying its real SEP-2575 session metadata plus
+    // a per-request progressToken that must never leak into internal scans.
+    let client_meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {
+            "roots": { "listChanged": true }
+        },
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "opencode-test",
+            "version": "1.0.0"
+        },
+        "progressToken": "client-only-token"
+    });
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": client_meta }
+        }))
+        .await;
+    let (_, list_resp) = client.recv_until_id(&json!(2)).await;
+    let page1_names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .expect("page1 tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        page1_names.contains(&"restart_server"),
+        "expected restart_server injected on strict stateless server: {list_resp}"
+    );
+
+    // Restart must propagate cached clientCapabilities/clientInfo onto every
+    // paginated candidate tools/list scan without leaking progressToken.
+    state["pages"] = json!([["echo_info", "alpha"], ["gamma"]]);
+    write_state(&state_file, &state);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "roots": { "listChanged": true }
+                    },
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "opencode-test",
+                        "version": "1.0.0"
+                    },
+                    "progressToken": "restart-token"
+                }
+            }
+        }))
+        .await;
+    let (_, restart_resp) = client.recv_until_id(&json!(3)).await;
+    let (is_err, restart_body) = parse_tool_result(&restart_resp);
+    assert!(!is_err, "strict stateless restart failed: {restart_body}");
+    assert_eq!(restart_body["toolsAdded"], json!(["gamma"]));
+    assert_eq!(restart_body["toolsRemoved"], json!(["beta"]));
+
+    // Inspect the replacement child's observed internal tools/list log.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "echo_info", "arguments": {} }
+        }))
+        .await;
+    let (_, info_resp) = client.recv_until_id(&json!(4)).await;
+    let (_, info_body) = parse_tool_result(&info_resp);
+    let internal_entries: Vec<&Value> = info_body["toolsListLog"]
+        .as_array()
+        .expect("toolsListLog")
+        .iter()
+        .filter(|e| e["isInternal"] == json!(true))
+        .collect();
+    assert_eq!(
+        internal_entries.len(),
+        2,
+        "expected 2 paginated internal tools/list calls on candidate: \
+         {internal_entries:?}"
+    );
+    for entry in internal_entries {
+        let meta = &entry["meta"];
+        assert_eq!(
+            meta["io.modelcontextprotocol/protocolVersion"],
+            "2026-07-28"
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientCapabilities"],
+            json!({ "roots": { "listChanged": true } })
+        );
+        assert_eq!(
+            meta["io.modelcontextprotocol/clientInfo"],
+            json!({ "name": "opencode-test", "version": "1.0.0" })
+        );
+        assert!(
+            meta.get("progressToken").is_none(),
+            "per-request progressToken must not leak into internal scans: {meta}"
+        );
+    }
+    assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+
+    // Part 2: Direct stateless client calling tools/list WITHOUT server/discover
+    // still passes strict _meta validation using the inbound request's _meta.
+    let mut direct = TestClient::spawn(config, ambient);
+    direct
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                    "progressToken": "direct-tok"
+                }
+            }
+        }))
+        .await;
+    let (_, direct_list) = direct.recv_until_id(&json!(1)).await;
+    assert!(
+        direct_list.get("error").is_none(),
+        "direct stateless tools/list failed: {direct_list}"
+    );
+    let direct_names: Vec<&str> = direct_list["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(direct_names.contains(&"restart_server"));
+    assert_eq!(direct.close_eof().await, ProxyExitCode::OK);
 }
 
 #[tokio::test]

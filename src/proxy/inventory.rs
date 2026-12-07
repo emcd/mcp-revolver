@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use super::{
-    ActiveChild, ChildStdoutEvent, ClientInput, ProxyCoordinator,
-    ProxyRuntime, ToolReservation, WriteOutcome,
+    ActiveChild, ChildStdoutEvent, ClientInput, HandshakeState,
+    ProxyCoordinator, ProxyRuntime, SessionProtocol, ToolReservation,
+    WriteOutcome,
 };
 use crate::protocol::{
     CHANNEL_CAPACITY, ChildMessageKind, ClientMessageKind, ERR_SERVER,
@@ -19,6 +20,12 @@ use crate::protocol::{
 };
 
 const MAX_SCAN_ATTEMPTS: usize = 3;
+
+const MCP_META_PROTOCOL_VERSION: &str =
+    "io.modelcontextprotocol/protocolVersion";
+const MCP_META_CLIENT_CAPABILITIES: &str =
+    "io.modelcontextprotocol/clientCapabilities";
+const MCP_META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 
 pub(super) enum ScanOutcome {
     Clean(BTreeSet<String>),
@@ -165,7 +172,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             let active_ids = self.active_client_id_set();
             let (internal_key, internal_id) =
                 self.internal_ids.allocate(&active_ids);
-            let req = build_tools_list_request(internal_id, cursor.as_deref());
+            let meta = effective_stateless_tools_list_meta(&self.handshake);
+            let req = build_tools_list_request(
+                internal_id,
+                cursor.as_deref(),
+                meta.as_ref(),
+            );
 
             match self.write_live_child_frame(&req, deadline).await {
                 WriteOutcome::Ok => {},
@@ -263,7 +275,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             let active_ids = self.active_client_id_set();
             let (internal_key, internal_id) =
                 self.internal_ids.allocate(&active_ids);
-            let req = build_tools_list_request(internal_id, cursor.as_deref());
+            let meta = effective_stateless_tools_list_meta(&self.handshake);
+            let req = build_tools_list_request(
+                internal_id,
+                cursor.as_deref(),
+                meta.as_ref(),
+            );
             match candidate
                 .write_frame_until(&req, deadline, &mut self.shutdown_rx)
                 .await
@@ -602,21 +619,133 @@ enum PageStep {
     Error(String),
 }
 
-fn build_tools_list_request(id: Value, cursor: Option<&str>) -> Value {
-    match cursor {
-        Some(c) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/list",
-            "params": { "cursor": c }
-        }),
-        None => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/list",
-            "params": {}
-        }),
+/// Captures SEP-2575 stateless session metadata fields from an inbound client
+/// JSON-RPC request's `params._meta`, ignoring per-request keys such as
+/// `progressToken`.
+///
+/// For `server/discover`, `protocolVersion` is treated only as a preference
+/// negotiated against `result.supportedVersions` via
+/// [`select_stateless_protocol_version`], so an unsupported probe version never
+/// overwrites the active stateless protocol version.
+pub(super) fn observe_client_stateless_meta(
+    handshake: &mut HandshakeState,
+    msg: &Value,
+) {
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(meta) = msg
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    if method != "server/discover"
+        && let Some(ver) =
+            meta.get(MCP_META_PROTOCOL_VERSION).and_then(Value::as_str)
+        && !ver.is_empty()
+    {
+        handshake.stateless_meta.insert(
+            MCP_META_PROTOCOL_VERSION.to_string(),
+            Value::String(ver.to_string()),
+        );
     }
+    if let Some(caps) = meta.get(MCP_META_CLIENT_CAPABILITIES)
+        && caps.is_object()
+    {
+        handshake
+            .stateless_meta
+            .insert(MCP_META_CLIENT_CAPABILITIES.to_string(), caps.clone());
+    }
+    if let Some(info) = meta.get(MCP_META_CLIENT_INFO)
+        && info.is_object()
+    {
+        handshake
+            .stateless_meta
+            .insert(MCP_META_CLIENT_INFO.to_string(), info.clone());
+    }
+}
+
+/// Chooses the fallback stateless protocol version from a `server/discover`
+/// exchange: prefers the client's requested version when advertised in
+/// `supported_versions`, otherwise selects the newest advertised version.
+pub(super) fn select_stateless_protocol_version(
+    discover_request: &Value,
+    supported_versions: Option<&BTreeSet<String>>,
+) -> Option<String> {
+    let requested = discover_request
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get(MCP_META_PROTOCOL_VERSION))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+
+    if let Some(supported) = supported_versions {
+        if let Some(req_ver) = requested
+            && supported.contains(req_ver)
+        {
+            return Some(req_ver.to_string());
+        }
+        if let Some(newest) = supported.iter().next_back() {
+            return Some(newest.clone());
+        }
+    }
+    requested.map(ToString::to_string)
+}
+
+fn effective_stateless_tools_list_meta(
+    handshake: &HandshakeState,
+) -> Option<Value> {
+    match handshake.protocol {
+        SessionProtocol::Stateful => None,
+        SessionProtocol::Stateless => {
+            let mut meta = handshake.stateless_meta.clone();
+            if !meta.contains_key(MCP_META_PROTOCOL_VERSION)
+                && let Some(ver) =
+                    handshake.preferred_stateless_version.as_ref()
+            {
+                meta.insert(
+                    MCP_META_PROTOCOL_VERSION.to_string(),
+                    Value::String(ver.clone()),
+                );
+            }
+            meta.entry(MCP_META_CLIENT_CAPABILITIES.to_string())
+                .or_insert_with(|| json!({}));
+            Some(Value::Object(meta))
+        },
+        SessionProtocol::Unknown => {
+            if handshake.stateless_meta.is_empty() {
+                return None;
+            }
+            let mut meta = handshake.stateless_meta.clone();
+            if meta.contains_key(MCP_META_PROTOCOL_VERSION) {
+                meta.entry(MCP_META_CLIENT_CAPABILITIES.to_string())
+                    .or_insert_with(|| json!({}));
+            }
+            Some(Value::Object(meta))
+        },
+    }
+}
+
+fn build_tools_list_request(
+    id: Value,
+    cursor: Option<&str>,
+    meta: Option<&Value>,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    if let Some(c) = cursor {
+        params.insert("cursor".to_string(), Value::String(c.to_string()));
+    }
+    if let Some(m) = meta {
+        params.insert("_meta".to_string(), m.clone());
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/list",
+        "params": Value::Object(params)
+    })
 }
 
 fn process_tools_page(

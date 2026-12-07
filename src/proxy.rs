@@ -488,6 +488,8 @@ pub(super) struct HandshakeState {
     pub(super) initialized_notification: bool,
     pub(super) discover_request: Option<Value>,
     pub(super) initial_supported_versions: Option<BTreeSet<String>>,
+    pub(super) preferred_stateless_version: Option<String>,
+    pub(super) stateless_meta: serde_json::Map<String, Value>,
     pub(super) advertised_capabilities: Option<Value>,
     pub(super) child_advertised_tools: Option<bool>,
 }

@@ -420,6 +420,7 @@ def emit(obj):
 init_params = None
 initialized_received = False
 discover_count = 0
+tools_list_log = []
 dynamic_collision = False
 mid_scan_triggered = False
 stderr_msg = state.get("startupStderr")
@@ -490,6 +491,43 @@ for raw in sys.stdin:
         continue
 
     if method == "tools/list":
+        meta = params.get("_meta")
+        tools_list_log.append({
+            "cursor": params.get("cursor"),
+            "meta": meta,
+            "isInternal": isinstance(req_id, str)
+            and req_id.startswith("__mcp_revolver_"),
+        })
+        if state.get("strictStatelessMeta"):
+            missing = []
+            ver = (
+                meta.get("io.modelcontextprotocol/protocolVersion")
+                if isinstance(meta, dict)
+                else None
+            )
+            caps = (
+                meta.get("io.modelcontextprotocol/clientCapabilities")
+                if isinstance(meta, dict)
+                else None
+            )
+            supported = state.get("supportedVersions", [])
+            if not isinstance(ver, str) or not ver or (
+                supported and ver not in supported
+            ):
+                missing.append("io.modelcontextprotocol/protocolVersion")
+            if not isinstance(caps, dict):
+                missing.append("io.modelcontextprotocol/clientCapabilities")
+            if missing:
+                emit({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "request _meta is missing or has malformed required fields: "
+                        + ", ".join(missing),
+                    },
+                })
+                continue
         pages = state.get("pages", [["echo_info"]])
         if dynamic_collision:
             pages = [["echo_info", state.get("collisionName", "restart_server")]]
@@ -544,6 +582,7 @@ for raw in sys.stdin:
                 "initParams": init_params,
                 "initializedReceived": initialized_received,
                 "discoverCount": discover_count,
+                "toolsListLog": tools_list_log,
                 "marker": state.get("marker", "default"),
             }
             emit({

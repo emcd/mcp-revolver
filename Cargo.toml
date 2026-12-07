@@ -1,6 +1,6 @@
 [package]
 name = "mcp-revolver"
-version = "0.3.0"
+version = "0.3.1"
 description = "Restartable stdio proxy for Model Context Protocol (MCP) servers."
 authors = []
 license = "Apache-2.0"

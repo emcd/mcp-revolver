@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
 ### Fixed
 
 - Fixed SEP-2575 stateless MCP `tools/list` inventory scans returning JSON-RPC

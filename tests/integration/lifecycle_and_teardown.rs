@@ -21,8 +21,9 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 use super::harness::{
-    TEST_SHUTDOWN_TIMEOUT_MS, TestClient, build_config, current_ambient_env,
-    default_state, parse_tool_result, write_fake_mcp_server, write_state,
+    TEST_SHUTDOWN_TIMEOUT_MS, TEST_STARTUP_TIMEOUT_MS, TestClient,
+    build_config, current_ambient_env, default_state, parse_tool_result,
+    write_fake_mcp_server, write_state,
 };
 
 struct UnconfirmedBuildRuntime {
@@ -696,5 +697,97 @@ async fn real_unresponsive_sigterm_child_and_leader_exits_first_grandchild() {
     assert_eq!(res, -1, "grandchild pid {gc_pid} must be terminated");
     assert_eq!(errno, Some(libc::ESRCH));
 
+    assert_eq!(client.close_eof().await, ProxyExitCode::OK);
+}
+
+#[tokio::test]
+async fn stateful_2026_07_28_restart_and_concurrent_refusal_include_result_type()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    let mut state = default_state();
+    state["protocolVersion"] = json!("2026-07-28");
+    write_state(&state_file, &state);
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+
+    #[cfg(unix)]
+    let pass_build_cmd = "sleep 0.25 && echo build-ok";
+    #[cfg(windows)]
+    let pass_build_cmd = "ping -n 2 127.0.0.1 >nul && echo build-ok";
+    let cfg = build_config(
+        &[
+            "mcp-revolver",
+            "--build-with",
+            pass_build_cmd,
+            "--shutdown-timeout-ms",
+            TEST_SHUTDOWN_TIMEOUT_MS,
+            "--startup-timeout-ms",
+            TEST_STARTUP_TIMEOUT_MS,
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+    let mut client = TestClient::spawn(cfg, ambient);
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0" }
+            }
+        }))
+        .await;
+    let (_, init_resp) = client.recv_until_id(&json!(1)).await;
+    assert_eq!(init_resp["result"]["protocolVersion"], "2026-07-28");
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .await;
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+
+    let mut resp_10 = None;
+    let mut resp_11 = None;
+    while resp_10.is_none() || resp_11.is_none() {
+        let frame = client.recv().await;
+        if frame.get("id") == Some(&json!(10)) {
+            resp_10 = Some(frame);
+        } else if frame.get("id") == Some(&json!(11)) {
+            resp_11 = Some(frame);
+        }
+    }
+    let r10 = resp_10.expect("resp 10");
+    let r11 = resp_11.expect("resp 11");
+    assert_eq!(r10["result"]["resultType"], "complete");
+    assert_eq!(r11["result"]["resultType"], "complete");
+    let (err10, _) = parse_tool_result(&r10);
+    let (err11, body11) = parse_tool_result(&r11);
+    assert!(!err10);
+    assert!(err11);
+    assert_eq!(body11["phase"], "concurrent");
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);
 }

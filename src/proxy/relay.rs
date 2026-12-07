@@ -22,9 +22,11 @@ use crate::protocol::{
     ChildMessageKind, ClientMessageKind, ERR_INTERNAL, ERR_METHOD_NOT_FOUND,
     ERR_SERVER, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, ParsedClientFrame,
     RequestIdKey, augment_response_capabilities, build_error_response,
-    build_tool_call_response, classify_child_message, classify_client_message,
-    extract_protocol_version, extract_supported_versions, inject_restart_tool,
+    build_tool_call_response_with_result_type, classify_child_message,
+    classify_client_message, extract_protocol_version,
+    extract_supported_versions, inject_restart_tool, is_iso_protocol_version,
     is_method_not_found_error, parse_frame,
+    protocol_version_requires_tool_result_type,
 };
 
 impl<R: ProxyRuntime> ProxyCoordinator<R> {
@@ -306,8 +308,17 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             && frame.targets_tool(&self.config.tool_name)
         {
             if let Some(id) = frame.value.get("id").cloned() {
-                let resp =
-                    self.failure_response(id, "validation", dup_err, None);
+                let trigger_meta =
+                    extract_operational_stateless_meta(&frame.value);
+                let include_result_type =
+                    self.tool_call_requires_result_type(trigger_meta.as_ref());
+                let resp = self.failure_response(
+                    id,
+                    "validation",
+                    dup_err,
+                    None,
+                    include_result_type,
+                );
                 let _ = self.send_upstream(&resp).await;
             }
             return;
@@ -484,8 +495,11 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         arguments: Value,
         trigger_meta: Option<&StatelessRequestMeta>,
     ) {
+        let include_result_type =
+            self.tool_call_requires_result_type(trigger_meta);
         if self.restart_in_progress {
-            let resp = self.concurrent_restart_response(id);
+            let resp =
+                self.concurrent_restart_response(id, include_result_type);
             let _ = self.send_upstream(&resp).await;
             return;
         }
@@ -515,8 +529,40 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             .await;
     }
 
-    pub(super) fn concurrent_restart_response(&self, id: Value) -> Value {
-        build_tool_call_response(
+    pub(super) fn tool_call_requires_result_type(
+        &self,
+        trigger_meta: Option<&StatelessRequestMeta>,
+    ) -> bool {
+        let trigger_ver = trigger_meta
+            .map(|m| m.protocol_version.as_str())
+            .filter(|v| {
+                is_iso_protocol_version(v)
+                    && self
+                        .handshake
+                        .initial_supported_versions
+                        .as_ref()
+                        .is_none_or(|supported| supported.contains(*v))
+            });
+        let effective_version = match self.handshake.protocol {
+            SessionProtocol::Stateful => {
+                self.handshake.negotiated_protocol_version.as_deref()
+            },
+            SessionProtocol::Stateless => trigger_ver
+                .or(self.handshake.preferred_stateless_version.as_deref())
+                .or(self.handshake.confirmed_stateless_version.as_deref()),
+            SessionProtocol::Unknown => trigger_ver
+                .or(self.handshake.confirmed_stateless_version.as_deref()),
+        };
+        effective_version
+            .is_some_and(protocol_version_requires_tool_result_type)
+    }
+
+    pub(super) fn concurrent_restart_response(
+        &self,
+        id: Value,
+        include_result_type: bool,
+    ) -> Value {
+        build_tool_call_response_with_result_type(
             id,
             &json!({
                 "ok": false,
@@ -528,6 +574,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 }
             }),
             true,
+            include_result_type,
         )
     }
 

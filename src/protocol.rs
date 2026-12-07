@@ -789,28 +789,83 @@ pub fn build_error_response(
     })
 }
 
+/// Minimum MCP protocol revision requiring `resultType: "complete"` on
+/// `tools/call` (`CallToolResult`) responses.
+pub const MCP_RESULT_TYPE_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Reports whether `version` is a well-formed ISO `YYYY-MM-DD` MCP protocol
+/// revision string.
+#[must_use]
+pub fn is_iso_protocol_version(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
+    let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Reports whether an MCP protocol revision string requires
+/// `"resultType": "complete"` on `tools/call` (`CallToolResult`) responses.
+#[must_use]
+pub fn protocol_version_requires_tool_result_type(version: &str) -> bool {
+    is_iso_protocol_version(version)
+        && version >= MCP_RESULT_TYPE_PROTOCOL_VERSION
+}
+
 /// Builds an MCP `tools/call` JSON-RPC 2.0 response wrapping a JSON payload
-/// in a single text content item.
+/// in a single text content item (pre-`2026-07-28` wire shape without
+/// `resultType`).
 #[must_use]
 pub fn build_tool_call_response(
     id: Value,
     payload: &Value,
     is_error: bool,
 ) -> Value {
+    build_tool_call_response_with_result_type(id, payload, is_error, false)
+}
+
+/// Builds an MCP `tools/call` JSON-RPC 2.0 response wrapping a JSON payload
+/// in a single text content item, including `"resultType": "complete"` when
+/// `include_result_type` is `true` (required for MCP revision `2026-07-28`
+/// and later) and omitting it otherwise.
+#[must_use]
+pub fn build_tool_call_response_with_result_type(
+    id: Value,
+    payload: &Value,
+    is_error: bool,
+    include_result_type: bool,
+) -> Value {
     let text = serde_json::to_string_pretty(payload)
         .unwrap_or_else(|_| payload.to_string());
+    let mut result = Map::new();
+    if include_result_type {
+        result.insert(
+            "resultType".to_string(),
+            Value::String("complete".to_string()),
+        );
+    }
+    result.insert(
+        "content".to_string(),
+        json!([
+            {
+                "type": "text",
+                "text": text
+            }
+        ]),
+    );
+    result.insert("isError".to_string(), Value::Bool(is_error));
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": {
-            "content": [
-                {
-                    "type": "text",
-                    "text": text
-                }
-            ],
-            "isError": is_error
-        }
+        "result": Value::Object(result)
     })
 }
 

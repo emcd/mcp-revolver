@@ -128,6 +128,7 @@ async fn post_spawn_setup_unconfirmed_latches_terminal_state_in_proxy() {
         }))
         .await;
     let (_, r1) = client.recv_until_id(&json!(2)).await;
+    assert!(r1["result"].get("resultType").is_none());
     let (is_err, b1) = parse_tool_result(&r1);
     assert!(is_err);
     assert_eq!(b1["phase"], "spawn");
@@ -145,11 +146,99 @@ async fn post_spawn_setup_unconfirmed_latches_terminal_state_in_proxy() {
         }))
         .await;
     let (_, r2) = client.recv_until_id(&json!(3)).await;
+    assert!(r2["result"].get("resultType").is_none());
     let (is_err, b2) = parse_tool_result(&r2);
     assert!(is_err);
     assert_eq!(b2["teardownUnconfirmed"], true);
     assert_eq!(runtime.spawn_calls.load(Ordering::SeqCst), 2);
     assert_eq!(runtime.build_calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        client.close_eof().await,
+        ProxyExitCode::UNCONFIRMED_OR_STALLED
+    );
+}
+
+#[tokio::test]
+async fn stateful_2026_07_28_unconfirmed_refusal_includes_result_type() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_file = tmp.path().join("state.json");
+    let mut state = default_state();
+    state["protocolVersion"] = json!("2026-07-28");
+    write_state(&state_file, &state);
+    let script = write_fake_mcp_server(tmp.path(), "fake-mcp", &state_file);
+    let script_str = script.display().to_string();
+    let ambient = current_ambient_env();
+
+    let cfg = build_config(
+        &[
+            "mcp-revolver",
+            "--build-with",
+            "true",
+            "--shutdown-timeout-ms",
+            "400",
+            "--",
+            &script_str,
+        ],
+        tmp.path(),
+        &ambient,
+    );
+    let runtime = Arc::new(PostSpawnUnconfirmedRuntime {
+        inner: SystemProxyRuntime,
+        spawn_calls: AtomicUsize::new(0),
+        build_calls: AtomicUsize::new(0),
+    });
+
+    let mut client =
+        TestClient::spawn_with_runtime(cfg, ambient, Arc::clone(&runtime));
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0" }
+            }
+        }))
+        .await;
+    let (_, init_resp) = client.recv_until_id(&json!(1)).await;
+    assert_eq!(init_resp["result"]["protocolVersion"], "2026-07-28");
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .await;
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, r1) = client.recv_until_id(&json!(2)).await;
+    assert_eq!(r1["result"]["resultType"], "complete");
+    let (is_err, b1) = parse_tool_result(&r1);
+    assert!(is_err);
+    assert_eq!(b1["teardownUnconfirmed"], true);
+
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "restart_server", "arguments": {} }
+        }))
+        .await;
+    let (_, r2) = client.recv_until_id(&json!(3)).await;
+    assert_eq!(r2["result"]["resultType"], "complete");
+    let (is_err, b2) = parse_tool_result(&r2);
+    assert!(is_err);
+    assert_eq!(b2["teardownUnconfirmed"], true);
 
     assert_eq!(
         client.close_eof().await,

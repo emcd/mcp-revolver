@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- Included `"resultType": "complete"` on all `restart_server` `tools/call`
+  (`CallToolResult`) responses (success, validation/build/spawn/readiness/inventory
+  errors, duplicate-key refusals, concurrent-restart refusals, and
+  `TeardownUnconfirmed` refusals) when the active MCP protocol revision is
+  `2026-07-28` or later, while omitting `resultType` for earlier revisions.
+
+### Added
+
+- Added non-breaking helpers `is_iso_protocol_version`,
+  `protocol_version_requires_tool_result_type`, and
+  `build_tool_call_response_with_result_type` in `mcp_revolver::protocol`.
+
 ## [0.3.1] - 2026-12-07
 
 ### Fixed

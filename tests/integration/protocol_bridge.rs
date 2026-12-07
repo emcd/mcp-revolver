@@ -129,6 +129,10 @@ async fn stateful_initialize_relay_restart_and_compatibility_rejection() {
     assert!(methods.contains(&"notifications/resources/list_changed"));
 
     let (is_err, body) = parse_tool_result(&restart_resp);
+    assert!(
+        restart_resp["result"].get("resultType").is_none(),
+        "pre-2026-07-28 stateful restart must omit resultType: {restart_resp}"
+    );
     assert!(!is_err, "expected successful restart, got: {body}");
     assert_eq!(body["ok"], true);
     assert_eq!(body["baselineAvailable"], true);
@@ -459,6 +463,11 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
         }))
         .await;
     let (_, restart_resp) = client.recv_until_id(&json!(3)).await;
+    assert_eq!(
+        restart_resp["result"]["resultType"], "complete",
+        "2026-07-28 restart_server success must include resultType complete: \
+         {restart_resp}"
+    );
     let (is_err, restart_body) = parse_tool_result(&restart_resp);
     assert!(!is_err, "strict stateless restart failed: {restart_body}");
     assert_eq!(restart_body["toolsAdded"], json!(["gamma"]));
@@ -667,6 +676,11 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
         }))
         .await;
     let (_, r4_resp) = client.recv_until_id(&json!(10)).await;
+    assert_eq!(
+        r4_resp["result"]["resultType"], "complete",
+        "2026-07-28 no-_meta restart must include resultType complete: \
+         {r4_resp}"
+    );
     let (is_err, r4_body) = parse_tool_result(&r4_resp);
     assert!(
         !is_err,
@@ -706,6 +720,80 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
         );
         assert!(meta.get("io.modelcontextprotocol/clientInfo").is_none());
     }
+
+    // 2026-07-28 validation error (isError: true) and duplicate-key refusal
+    // MUST also include resultType: "complete".
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": { "arguments": ["--disallowed"] },
+                "_meta": valid_call_meta
+            }
+        }))
+        .await;
+    let (_, val_err_resp) = client.recv_until_id(&json!(12)).await;
+    assert_eq!(val_err_resp["result"]["resultType"], "complete");
+    assert_eq!(val_err_resp["result"]["isError"], true);
+
+    client
+        .send_raw(
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"restart_server","arguments":{"reason":"a","reason":"b"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        )
+        .await;
+    let (_, dup_err_resp) = client.recv_until_id(&json!(13)).await;
+    assert_eq!(dup_err_resp["result"]["resultType"], "complete");
+    assert_eq!(dup_err_resp["result"]["isError"], true);
+
+    // Pre-2026-07-28 per-request version ("2025-11-25") on the dual-version
+    // server MUST omit resultType.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .await;
+    let (_, legacy_ver_resp) = client.recv_until_id(&json!(14)).await;
+    assert!(
+        legacy_ver_resp["result"].get("resultType").is_none(),
+        "2025-11-25 request must omit resultType: {legacy_ver_resp}"
+    );
+    let (is_err, legacy_ver_body) = parse_tool_result(&legacy_ver_resp);
+    assert!(!is_err, "2025-11-25 restart failed: {legacy_ver_body}");
+
+    // Known-unsupported per-request version ("2024-11-05") must NOT downgrade
+    // resultType; it falls back to discovery-preferred "2026-07-28".
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "restart_server",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2024-11-05",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .await;
+    let (_, unsup_ver_resp) = client.recv_until_id(&json!(15)).await;
+    assert_eq!(unsup_ver_resp["result"]["resultType"], "complete");
+    let (is_err, unsup_ver_body) = parse_tool_result(&unsup_ver_resp);
+    assert!(!is_err, "unsupported-ver fallback failed: {unsup_ver_body}");
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);
 
     // Part 2: Direct stateless client calling tools/list WITHOUT server/discover
@@ -777,6 +865,11 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
         }))
         .await;
     let (_, direct_restart) = direct.recv_until_id(&json!(3)).await;
+    assert_eq!(
+        direct_restart["result"]["resultType"], "complete",
+        "direct no-discover 2026-07-28 restart must include resultType \
+         complete: {direct_restart}"
+    );
     let (is_err, dr_body) = parse_tool_result(&direct_restart);
     assert!(!is_err, "direct no-_meta restart failed: {dr_body}");
 

@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use mcp_revolver::protocol::{
     BoundedLine, ChildMessageKind, ClientMessageKind, InternalIdAllocator,
     RequestIdKey, augment_response_capabilities, build_restart_tool,
+    build_tool_call_response, build_tool_call_response_with_result_type,
     classify_child_message, classify_client_message, encode_frame,
-    extract_tools_page, inject_restart_tool, parse_frame,
-    parse_restart_tool_input, read_bounded_line,
+    extract_tools_page, inject_restart_tool, is_iso_protocol_version,
+    parse_frame, parse_restart_tool_input,
+    protocol_version_requires_tool_result_type, read_bounded_line,
     verify_capabilities_compatible, verify_supported_versions_superset,
 };
 use serde_json::json;
@@ -267,4 +269,67 @@ fn parses_restart_tool_input_and_roundtrips_frames() {
         parse_frame(std::str::from_utf8(&encoded).expect("utf8").trim())
             .expect("decode");
     assert_eq!(decoded, frame);
+}
+
+#[test]
+fn sets_result_type_complete_only_for_mcp_2026_07_28_and_later() {
+    for v in ["2026-07-28", "2026-09-01", "2027-01-01"] {
+        assert!(is_iso_protocol_version(v), "expected valid ISO date: {v}");
+        assert!(
+            protocol_version_requires_tool_result_type(v),
+            "expected resultType required for {v}"
+        );
+    }
+    for v in [
+        "2026-07-27",
+        "2026-03-01",
+        "2025-11-25",
+        "2025-03-26",
+        "2024-11-05",
+        "",
+        "invalid",
+        "2026-7-28",
+        "2026/07/28",
+        "2026-00-15",
+        "2026-13-01",
+        "2026-07-00",
+        "2026-07-32",
+    ] {
+        assert!(
+            !protocol_version_requires_tool_result_type(v),
+            "expected resultType NOT required for {v}"
+        );
+    }
+
+    let payload = json!({ "ok": true });
+    let legacy = build_tool_call_response(json!(1), &payload, false);
+    assert!(legacy["result"].get("resultType").is_none());
+    assert_eq!(legacy["result"]["isError"], false);
+
+    let pre = build_tool_call_response_with_result_type(
+        json!(2),
+        &payload,
+        true,
+        false,
+    );
+    assert!(pre["result"].get("resultType").is_none());
+    assert_eq!(pre["result"]["isError"], true);
+
+    let modern_ok = build_tool_call_response_with_result_type(
+        json!(3),
+        &payload,
+        false,
+        true,
+    );
+    assert_eq!(modern_ok["result"]["resultType"], "complete");
+    assert_eq!(modern_ok["result"]["isError"], false);
+
+    let modern_err = build_tool_call_response_with_result_type(
+        json!(4),
+        &payload,
+        true,
+        true,
+    );
+    assert_eq!(modern_err["result"]["resultType"], "complete");
+    assert_eq!(modern_err["result"]["isError"], true);
 }

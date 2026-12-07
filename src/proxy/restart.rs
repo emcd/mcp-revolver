@@ -9,7 +9,9 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tracing::{error, info};
 
-use super::inventory::{ScanOutcome, StatelessRequestMeta};
+use super::inventory::{
+    ScanOutcome, StatelessRequestMeta, extract_operational_stateless_meta,
+};
 use super::{
     ActiveChild, ClientInput, ProxyCoordinator, ProxyRuntime, ToolReservation,
     UnconfirmedRecord,
@@ -20,8 +22,8 @@ use crate::process::TeardownOutcome;
 use crate::protocol::{
     ClientMessageKind, NOTIFY_PROMPTS_LIST_CHANGED,
     NOTIFY_RESOURCES_LIST_CHANGED, NOTIFY_TOOLS_LIST_CHANGED,
-    build_notification, build_tool_call_response, classify_client_message,
-    parse_restart_tool_input,
+    build_notification, build_tool_call_response_with_result_type,
+    classify_client_message, parse_restart_tool_input,
 };
 
 impl<R: ProxyRuntime> ProxyCoordinator<R> {
@@ -31,12 +33,16 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         raw_arguments: Value,
         trigger_meta: Option<&StatelessRequestMeta>,
     ) {
+        let include_result_type =
+            self.tool_call_requires_result_type(trigger_meta);
+
         if let Some(rec) = self.active_unconfirmed().cloned() {
             let resp = self.unconfirmed_refusal_response(
                 id,
                 "teardown_unconfirmed",
                 &rec,
                 None,
+                include_result_type,
             );
             let _ = self.send_upstream(&resp).await;
             return;
@@ -50,6 +56,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "validation",
                     &err.to_string(),
                     None,
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -66,6 +73,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "validation",
                         &err.to_string(),
                         None,
+                        include_result_type,
                     );
                     let _ = self.send_upstream(&resp).await;
                     return;
@@ -81,6 +89,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "validation",
                         &err.to_string(),
                         None,
+                        include_result_type,
                     );
                     let _ = self.send_upstream(&resp).await;
                     return;
@@ -105,6 +114,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                             "validation",
                             &err.to_string(),
                             None,
+                            include_result_type,
                         );
                         let _ = self.send_upstream(&resp).await;
                         return;
@@ -127,6 +137,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "validation",
                         &err.to_string(),
                         None,
+                        include_result_type,
                     );
                     let _ = self.send_upstream(&resp).await;
                     return;
@@ -148,6 +159,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "validation",
                     &err.to_string(),
                     None,
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -183,6 +195,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "build",
                     &rec,
                     Some(&outcome),
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -207,6 +220,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "build",
                     &err_msg,
                     Some(&outcome),
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -231,6 +245,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "validation",
                         &err.to_string(),
                         Some(&build_outcome),
+                        include_result_type,
                     );
                     let _ = self.send_upstream(&resp).await;
                     return;
@@ -260,6 +275,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "teardown",
                     &rec,
                     Some(&build_outcome),
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -273,6 +289,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 "shutdown",
                 "proxy shutting down during restart",
                 Some(&build_outcome),
+                include_result_type,
             );
             let _ = self.send_upstream(&resp).await;
             return;
@@ -336,6 +353,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "spawn",
                     &rec,
                     Some(&build_outcome),
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -350,6 +368,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     "spawn",
                     &err.to_string(),
                     Some(&build_outcome),
+                    include_result_type,
                 );
                 let _ = self.send_upstream(&resp).await;
                 return;
@@ -378,12 +397,14 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "readiness",
                         &rec,
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                     None => self.failure_response(
                         id,
                         "readiness",
                         &reason,
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                 };
                 let _ = self.send_upstream(&resp).await;
@@ -412,6 +433,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "inventory",
                         &rec,
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                     None => self.failure_response(
                         id,
@@ -422,6 +444,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                             self.config.tool_name
                         ),
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                 };
                 let _ = self.send_upstream(&resp).await;
@@ -437,6 +460,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "inventory",
                         &rec,
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                     None => self.failure_response(
                         id,
@@ -446,6 +470,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                              verified: {reason}"
                         ),
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                 };
                 let _ = self.send_upstream(&resp).await;
@@ -461,12 +486,14 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                         "inventory",
                         &rec,
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                     None => self.failure_response(
                         id,
                         "inventory",
                         "replacement child exited during tool inventory",
                         Some(&build_outcome),
+                        include_result_type,
                     ),
                 };
                 let _ = self.send_upstream(&resp).await;
@@ -519,7 +546,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         {
             obj.insert("reason".to_string(), Value::String(reason));
         }
-        let resp = build_tool_call_response(id, &payload, false);
+        let resp = build_tool_call_response_with_result_type(
+            id,
+            &payload,
+            false,
+            include_result_type,
+        );
         let _ = self.send_upstream(&resp).await;
     }
 
@@ -531,7 +563,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                     classify_client_message(&frame.value)
                 && tool_name == self.config.tool_name
             {
-                let resp = self.concurrent_restart_response(id);
+                let trigger_meta =
+                    extract_operational_stateless_meta(&frame.value);
+                let include_result_type =
+                    self.tool_call_requires_result_type(trigger_meta.as_ref());
+                let resp =
+                    self.concurrent_restart_response(id, include_result_type);
                 let _ = self.send_upstream(&resp).await;
                 continue;
             }
@@ -706,6 +743,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         phase: &str,
         error: &str,
         build: Option<&BuildOutcome>,
+        include_result_type: bool,
     ) -> Value {
         let mut payload = json!({
             "ok": false,
@@ -724,7 +762,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 serde_json::to_value(b).unwrap_or(Value::Null),
             );
         }
-        build_tool_call_response(id, &payload, true)
+        build_tool_call_response_with_result_type(
+            id,
+            &payload,
+            true,
+            include_result_type,
+        )
     }
 
     fn unconfirmed_refusal_response(
@@ -733,6 +776,7 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         phase: &str,
         rec: &UnconfirmedRecord,
         build: Option<&BuildOutcome>,
+        include_result_type: bool,
     ) -> Value {
         let mut payload = json!({
             "ok": false,
@@ -758,7 +802,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 serde_json::to_value(b).unwrap_or(Value::Null),
             );
         }
-        build_tool_call_response(id, &payload, true)
+        build_tool_call_response_with_result_type(
+            id,
+            &payload,
+            true,
+            include_result_type,
+        )
     }
 }
 

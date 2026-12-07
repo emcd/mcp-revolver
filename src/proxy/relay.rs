@@ -22,7 +22,8 @@ use crate::protocol::{
     ChildMessageKind, ClientMessageKind, ERR_INTERNAL, ERR_METHOD_NOT_FOUND,
     ERR_SERVER, MAX_FRAME_BYTES, MAX_IN_FLIGHT_REQUESTS, ParsedClientFrame,
     RequestIdKey, augment_response_capabilities, build_error_response,
-    build_tool_call_response_with_result_type, classify_child_message,
+    build_tool_call_response_with_result_type,
+    build_unsupported_protocol_version_error, classify_child_message,
     classify_client_message, extract_protocol_version,
     extract_supported_versions, inject_restart_tool, is_iso_protocol_version,
     is_method_not_found_error, parse_frame,
@@ -310,6 +311,13 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             if let Some(id) = frame.value.get("id").cloned() {
                 let trigger_meta =
                     extract_operational_stateless_meta(&frame.value);
+                if let Some(err) = self.unsupported_protocol_version_error(
+                    &id,
+                    trigger_meta.as_ref(),
+                ) {
+                    let _ = self.send_upstream(&err).await;
+                    return;
+                }
                 let include_result_type =
                     self.tool_call_requires_result_type(trigger_meta.as_ref());
                 let resp = self.failure_response(
@@ -495,6 +503,12 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
         arguments: Value,
         trigger_meta: Option<&StatelessRequestMeta>,
     ) {
+        if let Some(err) =
+            self.unsupported_protocol_version_error(&id, trigger_meta)
+        {
+            let _ = self.send_upstream(&err).await;
+            return;
+        }
         let include_result_type =
             self.tool_call_requires_result_type(trigger_meta);
         if self.restart_in_progress {
@@ -529,20 +543,33 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
             .await;
     }
 
+    pub(super) fn unsupported_protocol_version_error(
+        &self,
+        id: &Value,
+        trigger_meta: Option<&StatelessRequestMeta>,
+    ) -> Option<Value> {
+        if self.handshake.protocol == SessionProtocol::Stateful {
+            return None;
+        }
+        let req_meta = trigger_meta?;
+        let supported = self.handshake.initial_supported_versions.as_ref()?;
+        if supported.contains(&req_meta.protocol_version) {
+            return None;
+        }
+        Some(build_unsupported_protocol_version_error(
+            id.clone(),
+            &req_meta.protocol_version,
+            supported,
+        ))
+    }
+
     pub(super) fn tool_call_requires_result_type(
         &self,
         trigger_meta: Option<&StatelessRequestMeta>,
     ) -> bool {
         let trigger_ver = trigger_meta
             .map(|m| m.protocol_version.as_str())
-            .filter(|v| {
-                is_iso_protocol_version(v)
-                    && self
-                        .handshake
-                        .initial_supported_versions
-                        .as_ref()
-                        .is_none_or(|supported| supported.contains(*v))
-            });
+            .filter(|v| is_iso_protocol_version(v));
         let effective_version = match self.handshake.protocol {
             SessionProtocol::Stateful => {
                 self.handshake.negotiated_protocol_version.as_deref()

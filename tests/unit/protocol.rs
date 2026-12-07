@@ -4,14 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mcp_revolver::protocol::{
-    BoundedLine, ChildMessageKind, ClientMessageKind, InternalIdAllocator,
-    RequestIdKey, augment_response_capabilities, build_restart_tool,
+    BoundedLine, ChildMessageKind, ClientMessageKind,
+    ERR_UNSUPPORTED_PROTOCOL_VERSION, InternalIdAllocator, RequestIdKey,
+    augment_response_capabilities, build_restart_tool,
     build_tool_call_response, build_tool_call_response_with_result_type,
-    classify_child_message, classify_client_message, encode_frame,
-    extract_tools_page, inject_restart_tool, is_iso_protocol_version,
-    parse_frame, parse_restart_tool_input,
-    protocol_version_requires_tool_result_type, read_bounded_line,
-    verify_capabilities_compatible, verify_supported_versions_superset,
+    build_unsupported_protocol_version_error, classify_child_message,
+    classify_client_message, encode_frame, extract_tools_page,
+    inject_restart_tool, is_iso_protocol_version, parse_frame,
+    parse_restart_tool_input, protocol_version_requires_tool_result_type,
+    read_bounded_line, verify_capabilities_compatible,
+    verify_supported_versions_superset,
 };
 use serde_json::json;
 use tokio::io::BufReader;
@@ -332,4 +334,20 @@ fn sets_result_type_complete_only_for_mcp_2026_07_28_and_later() {
     );
     assert_eq!(modern_err["result"]["resultType"], "complete");
     assert_eq!(modern_err["result"]["isError"], true);
+
+    let supported: BTreeSet<String> = ["2025-11-25", "2026-07-28"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let unsup = build_unsupported_protocol_version_error(
+        json!(5),
+        "2024-11-05",
+        &supported,
+    );
+    assert_eq!(unsup["error"]["code"], ERR_UNSUPPORTED_PROTOCOL_VERSION);
+    assert_eq!(unsup["error"]["data"]["requested"], "2024-11-05");
+    assert_eq!(
+        unsup["error"]["data"]["supported"],
+        json!(["2026-07-28", "2025-11-25"])
+    );
 }

@@ -39,6 +39,9 @@ pub const ERR_INTERNAL: i64 = -32603;
 /// Implementation-defined JSON-RPC server error code for proxy lifecycle errors.
 pub const ERR_SERVER: i64 = -32000;
 
+/// MCP JSON-RPC error code for `UnsupportedProtocolVersionError` (`2026-07-28`+).
+pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+
 /// MCP notification method for tool list changes.
 pub const NOTIFY_TOOLS_LIST_CHANGED: &str = "notifications/tools/list_changed";
 
@@ -785,6 +788,31 @@ pub fn build_error_response(
         "error": {
             "code": code,
             "message": message.into(),
+        }
+    })
+}
+
+/// Builds an MCP `UnsupportedProtocolVersionError` JSON-RPC 2.0 error response
+/// (`-32022`) advertising `supported` revisions (newest-first) and echoing
+/// `requested`.
+#[must_use]
+pub fn build_unsupported_protocol_version_error(
+    id: Value,
+    requested: &str,
+    supported: &BTreeSet<String>,
+) -> Value {
+    let supported_list: Vec<&str> =
+        supported.iter().rev().map(String::as_str).collect();
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": ERR_UNSUPPORTED_PROTOCOL_VERSION,
+            "message": "Unsupported protocol version",
+            "data": {
+                "supported": supported_list,
+                "requested": requested,
+            }
         }
     })
 }

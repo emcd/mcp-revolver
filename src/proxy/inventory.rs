@@ -615,10 +615,21 @@ impl<R: ProxyRuntime> ProxyCoordinator<R> {
                 {
                     let trigger_meta =
                         extract_operational_stateless_meta(&frame.value);
-                    let include_result_type = self
-                        .tool_call_requires_result_type(trigger_meta.as_ref());
                     let resp = self
-                        .concurrent_restart_response(id, include_result_type);
+                        .unsupported_protocol_version_error(
+                            &id,
+                            trigger_meta.as_ref(),
+                        )
+                        .unwrap_or_else(|| {
+                            let include_result_type = self
+                                .tool_call_requires_result_type(
+                                    trigger_meta.as_ref(),
+                                );
+                            self.concurrent_restart_response(
+                                id,
+                                include_result_type,
+                            )
+                        });
                     let _ = self.send_upstream(&resp).await;
                     return false;
                 }

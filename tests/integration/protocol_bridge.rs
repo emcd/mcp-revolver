@@ -772,9 +772,11 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
     );
     let (is_err, legacy_ver_body) = parse_tool_result(&legacy_ver_resp);
     assert!(!is_err, "2025-11-25 restart failed: {legacy_ver_body}");
+    let live_pid = legacy_ver_body["backend"]["pid"].as_i64().expect("pid");
 
-    // Known-unsupported per-request version ("2024-11-05") must NOT downgrade
-    // resultType; it falls back to discovery-preferred "2026-07-28".
+    // Explicit known-unsupported version ("2024-11-05") MUST be rejected with
+    // UnsupportedProtocolVersionError (-32022) before restart side effects,
+    // leaving the same child PID alive and responsive.
     client
         .send(&json!({
             "jsonrpc": "2.0",
@@ -791,9 +793,23 @@ async fn strict_sep2575_stateless_tools_list_meta_across_discover_pagination_dir
         }))
         .await;
     let (_, unsup_ver_resp) = client.recv_until_id(&json!(15)).await;
-    assert_eq!(unsup_ver_resp["result"]["resultType"], "complete");
-    let (is_err, unsup_ver_body) = parse_tool_result(&unsup_ver_resp);
-    assert!(!is_err, "unsupported-ver fallback failed: {unsup_ver_body}");
+    assert!(unsup_ver_resp.get("result").is_none());
+    assert_eq!(unsup_ver_resp["error"]["code"], -32022);
+    assert_eq!(unsup_ver_resp["error"]["data"]["requested"], "2024-11-05");
+    assert_eq!(
+        unsup_ver_resp["error"]["data"]["supported"],
+        json!(["2026-07-28", "2025-11-25"])
+    );
+    client
+        .send(&json!({
+            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+            "params": { "name": "echo_info", "arguments": {}, "_meta": valid_call_meta }
+        }))
+        .await;
+    let (_, after_unsup) = client.recv_until_id(&json!(16)).await;
+    let (is_err, after_body) = parse_tool_result(&after_unsup);
+    assert!(!is_err);
+    assert_eq!(after_body["pid"].as_i64(), Some(live_pid));
     assert_eq!(client.close_eof().await, ProxyExitCode::OK);
 
     // Part 2: Direct stateless client calling tools/list WITHOUT server/discover

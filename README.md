@@ -1,7 +1,7 @@
 # mcp-revolver
 
 [![Tests Status](https://github.com/emcd/mcp-revolver/actions/workflows/tester.yaml/badge.svg?branch=master&event=push)](https://github.com/emcd/mcp-revolver/actions/workflows/tester.yaml)
-[![Project License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://spdx.org/licenses/Apache-2.0.html)
+[![Project License](https://img.shields.io/github/license/emcd/mcp-revolver)](https://github.com/emcd/mcp-revolver/blob/master/LICENSE.txt)
 [![Package Version](https://img.shields.io/crates/v/mcp-revolver)](https://crates.io/crates/mcp-revolver/)
 [![Documentation](https://docs.rs/mcp-revolver/badge.svg)](https://docs.rs/mcp-revolver/)
 
@@ -181,6 +181,7 @@ guide](https://emcd.github.io/documentation-common/v1/sphinx-html/common/contrib
 [![Last Commit](https://img.shields.io/github/last-commit/emcd/mcp-revolver)](https://github.com/emcd/mcp-revolver/)
 [![Copier](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/copier-org/copier/master/img/badge/badge-grayscale-inverted-border-orange.json)](https://github.com/copier-org/copier)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
+[![Rust](https://img.shields.io/badge/language-Rust-orange?logo=rust)](https://www.rust-lang.org/)
 [![Downloads](https://img.shields.io/crates/d/mcp-revolver)](https://crates.io/crates/mcp-revolver/)
 
 ## Other Projects by This Author 🌟

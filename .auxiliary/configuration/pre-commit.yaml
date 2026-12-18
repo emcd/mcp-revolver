@@ -45,7 +45,7 @@ repos:
     entry: 'cargo clippy --all-targets --no-default-features -- -D warnings'
     pass_filenames: false
     require_serial: true
-    stages: [ 'pre-commit', 'pre-merge-commit' ]
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
 
   - id: cargo-fmt
@@ -54,7 +54,7 @@ repos:
     entry: 'cargo fmt --all -- --check'
     pass_filenames: false
     require_serial: true
-    stages: [ 'pre-commit', 'pre-merge-commit' ]
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
 
   - id: linecheck
@@ -64,7 +64,7 @@ repos:
     pass_filenames: false
     always_run: true
     require_serial: true
-    stages: [ 'pre-commit', 'pre-merge-commit' ]
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
 
   - id: cargo-nextest
@@ -73,16 +73,15 @@ repos:
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo nextest run --no-default-features --locked --no-tests=warn --config-file .auxiliary/configuration/nextest.toml'"
     pass_filenames: false
     require_serial: true
-    stages: [ 'pre-commit', 'pre-merge-commit' ]
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
-    verbose: true
   - id: cargo-doctest
     name: 'Test (Rust: doctests)'
     language: system
     entry: "bash -c 'test -f Cargo.lock || cargo generate-lockfile; exec cargo test --doc --locked'"
     pass_filenames: false
     require_serial: true
-    stages: [ 'pre-commit', 'pre-merge-commit' ]
+    stages: [ 'pre-commit', 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
   - id: cargo-build-release
     name: 'Build (Rust: release)'
@@ -91,7 +90,7 @@ repos:
     pass_filenames: false
     always_run: true
     require_serial: true
-    stages: [ 'pre-push' ]
+    stages: [ 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
   - id: cargo-nextest-release
     name: 'Test (Rust: cargo-nextest, release)'
@@ -100,9 +99,8 @@ repos:
     pass_filenames: false
     always_run: true
     require_serial: true
-    stages: [ 'pre-push' ]
+    stages: [ 'pre-merge-commit', 'pre-push' ]
     fail_fast: true
-    verbose: true
   - id: cargo-doctest-release
     name: 'Test (Rust: doctests, release)'
     language: system
@@ -110,5 +108,5 @@ repos:
     pass_filenames: false
     always_run: true
     require_serial: true
-    stages: [ 'pre-push' ]
+    stages: [ 'pre-merge-commit', 'pre-push' ]
     fail_fast: true

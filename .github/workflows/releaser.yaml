@@ -63,7 +63,7 @@ jobs:
         shell: bash
 
       - name: Package
-        run: cargo package --locked --no-verify
+        run: cargo package --locked
   # Operator prerequisites, both one-time per crate:
   # - Register a crates.io trusted publisher before the first release. The
   #   template promises no tokenless first publication and stores no
